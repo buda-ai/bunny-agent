@@ -16,7 +16,7 @@ const esbuild = require("esbuild");
 // layout or hardcoding .pnpm paths.
 const libraryBuild = await esbuild.build({
   ...shared,
-  entryPoints: ["src/index.ts", "src/nextjs.ts", "src/shared/git-types.ts"],
+  entryPoints: ["src/index.ts", "src/nextjs.ts", "src/shared/git-types.ts", "src/routes/site-build-script.ts"],
   outdir: "dist",
   metafile: true,
 });

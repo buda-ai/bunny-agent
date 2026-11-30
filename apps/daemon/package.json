@@ -17,6 +17,10 @@
       "import": "./dist/nextjs.js",
       "types": "./dist/nextjs.d.ts"
     },
+    "./site-build": {
+      "import": "./dist/routes/site-build-script.js",
+      "types": "./dist/routes/site-build-script.d.ts"
+    },
     "./shared/git-types": {
       "import": "./dist/shared/git-types.js",
       "types": "./dist/shared/git-types.d.ts"

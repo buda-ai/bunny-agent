@@ -560,6 +560,56 @@ available for older clients.
 
 ## Development
 
+### Credential-free site builds
+
+An isolated Bunny Agent daemon can build a portable site artifact without
+receiving Cloudflare account credentials:
+
+```sh
+curl --fail-with-body -X POST http://localhost:3080/api/site/build \
+  -H 'Content-Type: application/json' \
+  -d '{"projectDir":"/agent/example.app"}' \
+  -o example-build.zip
+```
+
+The request accepts **only** `projectDir`. It must resolve inside the daemon's
+root or a mounted agent/space drive. The response is `application/zip`, with a
+bounded `Content-Length` (at most 32 MiB). The ZIP contains `manifest.json`,
+`modules/` and optional `assets/`. Check `/healthz` before invoking it:
+
+```json
+{
+  "siteBuild": {
+    "version": 1,
+    "artifactFormat": "buda-site-zip-v1",
+    "maxArchiveBytes": 33554432
+  }
+}
+```
+
+This object is under `data.capabilities`. A missing or incompatible capability
+requires an image upgrade; callers must not fall back to passing credentials to
+the legacy deploy endpoint.
+
+Prebuild framework output in the sandbox or use a supported Wrangler custom
+build command. Wrangler must be installed in the project or on the sandbox PATH.
+The build runs `wrangler deploy --dry-run --outdir --metafile`; it does not
+contact Cloudflare to deploy. Resource bindings, custom module rules and
+unsupported configuration fail before an artifact is returned.
+
+The trusted Buda backend fetches the ZIP through the authenticated Sandock proxy,
+validates its paths, sizes, modules and metadata, and selects the authorized
+deployment target. Only the backend holds the Cloudflare API token and installs
+application runtime secrets. No credentials or runtime secret map belong in
+the build request or sandbox environment.
+
+The daemon itself must run inside an isolated sandbox: environment scrubbing
+alone does not isolate a same-user process from host files or `/proc`. Local
+host callers need a separate container or equivalent OS boundary. The exported
+`@bunny-agent/daemon/site-build` helper can be used inside such a builder image.
+
+### Run locally
+
 ```bash
 cd apps/bunny-agent-daemon
 pnpm install && pnpm build

@@ -16,7 +16,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const CAPACITY_ERROR =
   "Model context limit reached. Conversation size exceeds model capacity.";
@@ -284,6 +284,28 @@ describe("Kiro context-capacity recovery through Pi HTTP", () => {
           event.errorMessage?.includes("after one compact-and-retry"),
       ),
     ).toBe(true);
+  });
+
+  it("recognizes a repeated overflow after compaction with the same millisecond timestamp", async () => {
+    // Keep network requests and timers real while reproducing a fast retry
+    // whose assistant message and preceding compaction share a clock tick.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const result = await runHttpCase("repeat");
+      expect([result.normalCalls, result.summaryCalls]).toEqual([2, 1]);
+      expect(result.compactions).toHaveLength(1);
+      expect(result.compactions[0].timestamp).toBe(new Date().toISOString());
+      expect(
+        result.events.some(
+          (event) =>
+            event.type === "compaction_end" &&
+            event.willRetry === false &&
+            event.errorMessage?.includes("after one compact-and-retry"),
+        ),
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reports summary failure without replacing the session history", async () => {
