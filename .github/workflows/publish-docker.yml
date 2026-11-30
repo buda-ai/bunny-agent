@@ -66,6 +66,47 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Detected version: ${VERSION} (from tag: ${TAG})"
 
+      - name: Set up Node.js for npm availability checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # A successful npm publish can precede public registry availability.
+      # Wait for both exact versions before starting either platform build.
+      - name: Wait for Docker dependencies on npm
+        timeout-minutes: 15
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+          NPM_CONFIG_FETCH_RETRIES: 0
+          NPM_CONFIG_FETCH_TIMEOUT: 10000
+        run: |
+          set -euo pipefail
+          for attempt in {1..60}; do
+            missing=()
+            for package in @bunny-agent/runner-cli @bunny-agent/daemon; do
+              if published_version=$(npm view "${package}@${VERSION}" version --prefer-online 2>/dev/null) &&
+                [ "$published_version" = "$VERSION" ]; then
+                continue
+              fi
+              missing+=("${package}@${VERSION}")
+            done
+
+            if [ "${#missing[@]}" -eq 0 ]; then
+              echo "Both Docker dependencies are available on npm at ${VERSION}."
+              exit 0
+            fi
+
+            if [ "$attempt" -eq 60 ]; then
+              echo "::error::Timed out waiting for npm packages: ${missing[*]}"
+              exit 1
+            fi
+
+            echo "Waiting for npm packages (attempt ${attempt}/60): ${missing[*]}"
+            sleep 10
+          done
+
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
