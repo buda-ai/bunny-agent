@@ -34,3 +34,12 @@ This endpoint must execute inside an isolated agent sandbox. An empty child envi
 - The test now confirms the real descendant is running before cancellation, then waits within a bounded deadline for it to stop executing. Linux zombie/dead states count as terminated; permission and unexpected process-inspection errors still fail. Temporary-file cleanup and the cancelled-build result remain asserted. Production cancellation behavior is unchanged.
 - Verification: the actual cancellation test passed 20 consecutive runs on Node 22.22.0 and 20 on Node 24.22.1. Scoped daemon typecheck, focused build-API tests and Biome passed.
 - Independent verification in a clean Node 22 Docker environment passed all 144 daemon tests. The container avoids this workstation's unrelated root-owned `/agent` mount; no filesystem behavior or production code changed.
+
+## CI context-recovery ordering
+
+- Integration testing exposed an existing Pi SDK guard that classified assistant errors as stale using millisecond timestamps. A fast HTTP retry can share its timestamp with the compaction that precedes it, suppressing the terminal overflow event after the one allowed recovery attempt.
+- Extended the existing `pi-coding-agent` package patch to compare persisted transcript entry order when both entries are available. Messages before the latest compaction remain suppressed; a response appended afterward is recognized even on the same clock tick. Timestamp fallback remains for messages that cannot be located in the persisted branch.
+- Added a deterministic frozen-Date regression with real HTTP and real timers. It reproduced the missing terminal event before the SDK fix and passed afterward, preserving the exact two normal requests, one summarization request, and one compaction limit. All twelve context-recovery cases passed.
+- Regenerated the package patch and its lockfile hash with pnpm; retained existing dependency resolutions and omitted unrelated registry metadata refreshes.
+- Verification: all 437 runner-pi tests passed with live tiers enabled on Node 24, along with scoped runner-pi typecheck, focused Biome and diff checks.
+- Independent clean Node 22 verification passed all 144 daemon tests and 437 runner-pi tests, affected dependency builds and typechecks, and repository lint.

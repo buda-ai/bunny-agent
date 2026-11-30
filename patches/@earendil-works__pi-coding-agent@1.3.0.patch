@@ -1,5 +1,5 @@
 diff --git a/dist/core/agent-session.js b/dist/core/agent-session.js
-index 11ab140..3f1acfb 100644
+index 11ab140cd4a227d03bf247de3b0d6a7197e892e0..e55ced5ed617cd06ed079e0ab741fff34d34c65a 100644
 --- a/dist/core/agent-session.js
 +++ b/dist/core/agent-session.js
 @@ -1420,14 +1420,16 @@ export class AgentSession {
@@ -42,8 +42,46 @@ index 11ab140..3f1acfb 100644
      async _handlePostAgentRun() {
          const message = this._lastAssistantMessage;
          const toolResults = this._lastAssistantToolResults;
+@@ -2374,11 +2390,19 @@ export class AgentSession {
+         const messageModel = this._modelForMessage(assistantMessage);
+         const sameModel = messageModel !== undefined;
+         const contextWindow = (messageModel ?? this.model)?.contextWindow ?? 0;
+-        // Skip compaction checks if this assistant message is older than the latest
+-        // compaction boundary. This prevents a stale pre-compaction usage/error
+-        // from retriggering compaction on the first prompt after compaction.
+-        const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+-        const assistantIsFromBeforeCompaction = compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
++        // Skip messages persisted before the latest compaction boundary. Transcript
++        // order is authoritative: a fast retry can share its millisecond timestamp
++        // with the preceding compaction. Keep the timestamp fallback only when a
++        // message cannot be located in the persisted branch.
++        const branch = this.sessionManager.getBranch();
++        const assistantEntryId = this._findPersistedMessageEntryId(assistantMessage);
++        const assistantIndex = assistantEntryId ? branch.findIndex((entry) => entry.id === assistantEntryId) : -1;
++        const compactionEntry = getLatestCompactionEntry(branch);
++        const compactionIndex = compactionEntry ? branch.findIndex((entry) => entry.id === compactionEntry.id) : -1;
++        const assistantIsFromBeforeCompaction = compactionEntry !== null &&
++            (assistantIndex >= 0 && compactionIndex >= 0
++                ? assistantIndex < compactionIndex
++                : assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime());
+         if (assistantIsFromBeforeCompaction) {
+             return false;
+         }
+@@ -2386,12 +2410,9 @@ export class AgentSession {
+         // A length stop is recoverable when output ended below the model's original desired limit,
+         // independent of the configured context size or any context-clamped provider request limit.
+         const currentProjection = this.sessionManager.buildSessionProjection();
+-        const assistantEntryId = this._findPersistedMessageEntryId(assistantMessage);
+         const assistantIsProjected = assistantEntryId === undefined ||
+             currentProjection.entries.some((entry) => entry.sourceEntry.id === assistantEntryId &&
+                 entry.messages.some((message) => message.role === "assistant"));
+-        const branch = this.sessionManager.getBranch();
+-        const assistantIndex = assistantEntryId ? branch.findIndex((entry) => entry.id === assistantEntryId) : -1;
+         const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
+         const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry) => entry.type === "context_edit");
+         const latestAssistantEdit = entriesAfterAssistant
 diff --git a/dist/core/system-prompt.js b/dist/core/system-prompt.js
-index 83bf108..eb42d4d 100644
+index 83bf10846ff4ea275e73b29c54739af89d8c6028..eb42d4da9b34b4b77c530c0d5fe3645dd675d5a7 100644
 --- a/dist/core/system-prompt.js
 +++ b/dist/core/system-prompt.js
 @@ -75,11 +75,14 @@ export function buildSystemPromptSections(input) {
