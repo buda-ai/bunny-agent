@@ -27,6 +27,7 @@ import {
 import { parseMultipart } from "./multipart.js";
 import { DaemonRouter } from "./router.js";
 import { fsDownload, fsUpload, fsWriteStream } from "./routes/fs.js";
+import { buildSiteArchive, readSiteBuildRequest } from "./routes/site-build.js";
 import { AppError, type AppState, fail, guessMimeType } from "./utils.js";
 
 export function createNextHandler(opts: { root: string; prefix?: string }) {
@@ -64,6 +65,41 @@ export function createNextHandler(opts: { root: string; prefix?: string }) {
       ? url.pathname.slice(prefix.length) || "/"
       : url.pathname;
     const method = req.method ?? "GET";
+
+    if (method === "POST" && pathname === "/api/site/build") {
+      try {
+        const body = async function* () {
+          const reader = req.body?.getReader();
+          if (!reader) return;
+          try {
+            for (;;) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              yield chunk.value;
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        };
+        const input = await readSiteBuildRequest(body());
+        const archive = await buildSiteArchive(state, input, req.signal);
+        return new Response(new Uint8Array(archive), {
+          headers: {
+            "Content-Type": "application/zip",
+            "Content-Length": String(archive.length),
+            "Cache-Control": "no-store",
+          },
+        });
+      } catch (error) {
+        const status = error instanceof AppError ? error.status : 500;
+        return Response.json(
+          fail(
+            error instanceof AppError ? error.message : "Site build failed.",
+          ),
+          { status },
+        );
+      }
+    }
 
     // AI SDK is POST-only. ACP Streamable HTTP additionally uses GET for
     // connection/session SSE streams and DELETE to close the connection.

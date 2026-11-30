@@ -11,6 +11,7 @@ import {
 import { parseMultipart } from "./multipart.js";
 import { DaemonRouter } from "./router.js";
 import { fsDownload, fsUpload, fsWriteStream } from "./routes/fs.js";
+import { buildSiteArchive, readSiteBuildRequest } from "./routes/site-build.js";
 import { AppError, type AppState, fail, guessMimeType } from "./utils.js";
 
 export interface DaemonConfig {
@@ -54,6 +55,40 @@ export function createDaemon(config: DaemonConfig): http.Server {
         `http://${req.headers.host ?? "localhost"}`,
       );
       const pathname = url.pathname;
+
+      // A build returns bytes only. Credentials and deployment targets are not
+      // part of this API, and project-controlled logs never enter the response.
+      if (method === "POST" && pathname === "/api/site/build") {
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        res.once("close", cancel);
+        try {
+          const input = await readSiteBuildRequest(req);
+          const archive = await buildSiteArchive(
+            state,
+            input,
+            controller.signal,
+          );
+          res.writeHead(200, {
+            "Content-Type": "application/zip",
+            "Content-Length": archive.length,
+            "Cache-Control": "no-store",
+          });
+          res.end(archive);
+        } catch (error) {
+          const status = error instanceof AppError ? error.status : 500;
+          sendJson(
+            res,
+            status,
+            fail(
+              error instanceof AppError ? error.message : "Site build failed.",
+            ),
+          );
+        } finally {
+          res.off("close", cancel);
+        }
+        return;
+      }
 
       // AI SDK run + control are POST-only. ACP Streamable HTTP additionally
       // uses GET for connection/session SSE streams and DELETE to close the

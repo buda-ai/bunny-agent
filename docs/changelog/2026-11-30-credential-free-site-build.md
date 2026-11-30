@@ -1,0 +1,29 @@
+# Credential-free site build API
+
+Date: 2026-11-30
+
+## Request
+
+Investigate Bunny Agent, Sandock and Buda as one deployment flow. Build app Workers with Wrangler dry run inside the agent sandbox, return a ZIP to the trusted Buda backend, and keep Cloudflare account credentials exclusively in that backend.
+
+## Changes
+
+- Added `POST /api/site/build` to the standalone daemon and Next.js adapter. Its only accepted request field is an absolute `projectDir` within a mounted drive. Account identity, namespace, script name and environment maps are rejected.
+- Added `/healthz` capability `siteBuild` version 1 with the portable `buda-site-zip-v1` artifact format and a 32 MiB archive limit.
+- Builds use `wrangler deploy --dry-run --outdir --metafile` in a child process with an explicit minimal environment and isolated Wrangler configuration home. Standard output carries only the ZIP; child logs and errors cannot echo credentials through the API.
+- Added strict request/output limits, detached subprocess-group cleanup on timeout/abort, and unsupported-resource/configuration rejection. ZIP output includes modules, static assets and a small manifest, without account upload targets.
+- Exposed the self-contained build helper as `@bunny-agent/daemon/site-build` for isolated local builders. Legacy deploy/delete endpoints remain compatible, but the new build API never calls them or Cloudflare.
+
+## Trust boundary
+
+This endpoint must execute inside an isolated agent sandbox. An empty child environment alone cannot prevent code running as the daemon's user from reading that host's files or process environment. The sandbox must never contain the platform Cloudflare API token or application runtime secrets. Buda owns ZIP validation, authorization, target selection, runtime secret binding and final Cloudflare API upload.
+
+## Validation
+
+- Ten focused tests passed through the actual standalone HTTP daemon, Next.js adapter and real build subprocess.
+- Coverage includes portable ZIP decoding, `--dry-run`, excluded platform/runtime environment values, rejected upload fields, mounted-drive confinement, request limits, cancellation with descendant-process cleanup and sanitized child errors.
+- The standalone production bundle and library build completed successfully; scoped daemon typecheck passed. The build tests plus unchanged deploy tests passed together (44 tests).
+
+- Cross-service acceptance passed in an actual Sandock sandbox: Buda's authenticated HTTP deployment API requested this daemon's ZIP build, validated it and uploaded through its own backend to Cloudflare's development dispatch namespace. Worker API/HTML/CSS returned 200; real database history recorded both deploys; removed runtime bindings disappeared on redeploy.
+- The build's public probe confirmed no Cloudflare, application-runtime or Sandock credentials. The temporary Worker and sandbox were deleted and each deletion was read back as 404. The test explicitly provisioned the sandbox; package/image rollout and browser UI are separate from this source acceptance.
+- Staged production bundle SHA256: `fa1cd97dfd79eb8ccab339da1de4d55e2a34dd3e5fb1674599ee8c99d90739f2`.
