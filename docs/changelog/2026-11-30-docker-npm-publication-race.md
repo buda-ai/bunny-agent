@@ -54,3 +54,15 @@ None.
   workflow-only fix.
 - The local container check covered dependency installation and CLI startup;
   it did not build or publish the full multi-platform image.
+
+## Release recovery
+
+- Re-ran the original failed GitHub Actions job after the exact npm packages
+  became publicly available. Attempt 2 completed successfully:
+  https://github.com/buda-ai/bunny-agent/actions/runs/46339017541/job/141609237158
+- Independently verified the Docker Hub tag `vikadata/bunny-agent:0.10.3-beta5`.
+  It was published at 03:28:15 UTC with both `linux/amd64` and `linux/arm64`.
+  The manifest digest is
+  `sha256:39a1e4acffd93d8a403e56d3a25289c5de64c1b2271f40fa8ed941e6ccaa0db2`.
+- This recovery ran the existing tagged workflow. It confirms the release is
+  unblocked; the new availability check is covered by the local scenarios above.
