@@ -105,6 +105,26 @@ function zipFiles(zip: Buffer) {
   return entries;
 }
 
+async function isProcessRunning(pid: number): Promise<boolean> {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+  if (process.platform !== "linux") return true;
+  try {
+    const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+    const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+    // Linux retains a terminated process's PID until its parent reaps it.
+    // kill(pid, 0) succeeds for zombies even though they cannot execute work.
+    return state !== "Z" && state !== "X";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 describe("credential-free site build", () => {
   it("returns a portable ZIP and the actual child never receives account or runtime credentials", async () => {
     const { state, project } = await fixture();
@@ -184,15 +204,23 @@ describe("credential-free site build", () => {
     );
     const failure = expect(building).rejects.toMatchObject({ status: 499 });
     let child = 0;
-    for (let attempt = 0; attempt < 40; attempt++) {
-      child = Number(await readFile(marker, "utf8").catch(() => "0"));
-      if (child) break;
-      await new Promise((resolve) => setTimeout(resolve, 25));
+    try {
+      await vi.waitFor(
+        async () => {
+          child = Number(await readFile(marker, "utf8"));
+          expect(child).toBeGreaterThan(0);
+        },
+        { timeout: 2000, interval: 25 },
+      );
+      expect(await isProcessRunning(child)).toBe(true);
+    } finally {
+      controller.abort();
     }
-    controller.abort();
     await failure;
-    expect(child).toBeGreaterThan(0);
-    expect(() => process.kill(child, 0)).toThrow();
+    await vi.waitFor(
+      async () => expect(await isProcessRunning(child)).toBe(false),
+      { timeout: 2000, interval: 25 },
+    );
     const temporaryAfter = (await readdir(os.tmpdir())).filter((name) =>
       name.startsWith("bunny-site-build-"),
     );

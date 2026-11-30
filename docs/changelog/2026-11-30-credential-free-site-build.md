@@ -27,3 +27,10 @@ This endpoint must execute inside an isolated agent sandbox. An empty child envi
 - Cross-service acceptance passed in an actual Sandock sandbox: Buda's authenticated HTTP deployment API requested this daemon's ZIP build, validated it and uploaded through its own backend to Cloudflare's development dispatch namespace. Worker API/HTML/CSS returned 200; real database history recorded both deploys; removed runtime bindings disappeared on redeploy.
 - The build's public probe confirmed no Cloudflare, application-runtime or Sandock credentials. The temporary Worker and sandbox were deleted and each deletion was read back as 404. The test explicitly provisioned the sandbox; package/image rollout and browser UI are separate from this source acceptance.
 - Staged production bundle SHA256: `fa1cd97dfd79eb8ccab339da1de4d55e2a34dd3e5fb1674599ee8c99d90739f2`.
+
+## CI cancellation assertion
+
+- Fixed a Node 22 CI race in the cancellation regression. The test required a descendant's PID to disappear immediately after cancellation, but Linux can retain a killed process briefly as a non-running zombie. A 100-run reproduction observed this twice; both retained PIDs were already in state `Z`.
+- The test now confirms the real descendant is running before cancellation, then waits within a bounded deadline for it to stop executing. Linux zombie/dead states count as terminated; permission and unexpected process-inspection errors still fail. Temporary-file cleanup and the cancelled-build result remain asserted. Production cancellation behavior is unchanged.
+- Verification: the actual cancellation test passed 20 consecutive runs on Node 22.22.0 and 20 on Node 24.22.1. Scoped daemon typecheck, focused build-API tests and Biome passed.
+- Independent verification in a clean Node 22 Docker environment passed all 144 daemon tests. The container avoids this workstation's unrelated root-owned `/agent` mount; no filesystem behavior or production code changed.
