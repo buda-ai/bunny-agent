@@ -41,6 +41,7 @@ import {
   type McpConfig,
   shouldEnableMcp,
 } from "./mcp-config.js";
+import { withOpenAIHostedToolSearch } from "./openai-tool-search.js";
 import {
   extractSessionContext,
   isSessionFileTooLarge,
@@ -796,6 +797,10 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
 
         try {
           await session.bindExtensions({ mode: "print" });
+          session.agent.streamFunction = withOpenAIHostedToolSearch(
+            session.agent.streamFunction,
+            getEnvValue(options.env, "BUNNY_OPENAI_TOOL_SEARCH"),
+          );
         } catch (error) {
           await disposePiSession(session);
           throw error;
