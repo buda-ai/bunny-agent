@@ -34,6 +34,10 @@ import {
   citationSourceGuidance,
   createCitationSessionRegistry,
 } from "./citation-session-cache.js";
+import {
+  createClientToolSearch,
+  DISCOVER_TOOLS,
+} from "./client-tool-search.js";
 import { buildImageEditTool, buildImageGenerateTool } from "./image-tools.js";
 import { createPiLiveController } from "./live-control.js";
 import {
@@ -65,6 +69,7 @@ import {
   createSecretGuardExtension,
 } from "./tool-overrides.js";
 import { buildToolDefinitionsFromRefs, type PiToolRef } from "./tool-refs.js";
+import { selectToolSearch } from "./tool-search-config.js";
 import { getUsageFromAgentEndMessages } from "./usage-metadata.js";
 
 const LOG_PREFIX = "[bunny-agent:pi]";
@@ -608,6 +613,8 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
           }
           model = registered;
         }
+        // Built-in model records are shared across runs.
+        model = { ...model };
         applyModelOverrides(model, provider, options.env);
 
         const forkFrom = options.forkFrom?.trim();
@@ -723,6 +730,18 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
         }
 
         const allowedTools = normalizeAllowedTools(options.allowedTools);
+        const toolSearch = selectToolSearch(
+          model,
+          getEnvValue(options.env, "BUNNY_TOOL_SEARCH"),
+          getEnvValue(options.env, "BUNNY_OPENAI_TOOL_SEARCH"),
+          getEnvValue(options.env, "BUNNY_CLIENT_TOOL_SEARCH"),
+        );
+        const clientToolSearch = createClientToolSearch(
+          model,
+          toolSearch.client,
+          options.toolRefs,
+          allowedTools,
+        );
         const toolRefDefinitions =
           options.toolRefs && options.toolRefs.length > 0
             ? buildToolDefinitionsFromRefs(options.toolRefs)
@@ -778,10 +797,14 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
           modelRuntime,
           resourceLoader,
           thinkingLevel,
-          tools: allowedTools,
+          tools:
+            allowedTools && clientToolSearch
+              ? [...allowedTools, DISCOVER_TOOLS]
+              : allowedTools,
           customTools: [
             ...applyAllowedTools(customTools, allowedTools),
             ...toolRefDefinitions,
+            ...(clientToolSearch ? [clientToolSearch.tool] : []),
             ...(askUserQuestionEnabled
               ? [
                   buildAskUserQuestionTool({
@@ -797,9 +820,10 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
 
         try {
           await session.bindExtensions({ mode: "print" });
+          clientToolSearch?.bind(session);
           session.agent.streamFunction = withOpenAIHostedToolSearch(
             session.agent.streamFunction,
-            getEnvValue(options.env, "BUNNY_OPENAI_TOOL_SEARCH"),
+            toolSearch.hosted,
           );
         } catch (error) {
           await disposePiSession(session);

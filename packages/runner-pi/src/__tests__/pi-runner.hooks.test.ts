@@ -249,4 +249,67 @@ describe("createPiRunner tool hooks (real pi session)", () => {
     const resumed = JSON.stringify(fake.requests[1].messages);
     expect(resumed).toContain("first");
   });
+
+  it("loads only the selected tool group and restores it in the same catalog on resume", async () => {
+    const fake = await startServer(
+      [
+        {
+          toolCall: {
+            name: "discover_tools",
+            arguments: { namespace: "image" },
+          },
+        },
+        { toolCall: { name: "lookup", arguments: {} } },
+        { text: "first" },
+        { text: "second" },
+        { text: "third" },
+      ],
+      { toolBody: "fixture found" },
+    );
+    const options = {
+      yolo: true,
+      allowedTools: ["read", "lookup"],
+      env: {
+        FAKEPROV_API_KEY: SECRET,
+        FAKEPROV_BASE_URL: fake.baseUrl,
+        BUNNY_TOOL_SEARCH: JSON.stringify({
+          model: "fake-model",
+          baseUrl: fake.baseUrl,
+          namespaces: [
+            {
+              name: "image",
+              description: "Fixture lookup",
+              tools: ["lookup", "unavailable"],
+            },
+            {
+              name: "video",
+              description: "An unconfigured tool",
+              tools: ["missing"],
+            },
+          ],
+        }),
+      },
+      toolRefs: ["lookup", "unavailable"].map((name) => ({
+        name,
+        description: "Look something up",
+        inputSchema: { type: "object", properties: {} },
+        runtime: { type: "http" as const, url: `${fake.baseUrl}/tool` },
+      })),
+    };
+
+    const first = await runPi(fake, options);
+    const sessionId = /"sessionId":"([^"]+)"/.exec(first)?.[1];
+    expect(sessionId).toBeTruthy();
+    const declaredTools = (index: number) =>
+      fake.requests[index].tools?.map((tool) => tool.function.name);
+    expect(declaredTools(0)).toEqual(["read", "discover_tools"]);
+    expect(declaredTools(1)).toEqual(["read", "discover_tools", "lookup"]);
+    expect(toolResultText(fake.requests[2], "call_2")).toBe("fixture found");
+
+    await runPi(fake, { ...options, sessionId });
+    expect(declaredTools(3)).toEqual(["read", "discover_tools", "lookup"]);
+
+    await runPi(fake, { ...options, sessionId, allowedTools: ["read"] });
+    expect(declaredTools(4)).toEqual(["read"]);
+  });
 });
