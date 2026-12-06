@@ -1,19 +1,14 @@
-# Pi client-side tool search for Chat Completions
+# Pi client-side tool search
 
-The Pi runner can defer configured HTTP and module tool references behind a
-standard `discover_tools` function on Chat Completions and Anthropic
-Messages routes. This allows gateways without a native hosted search
-operation to expose tool groups on demand.
+The Pi runner uses the built-in tool search extension to defer configured
+HTTP and module tool references on Chat Completions and Anthropic Messages.
 
-The host can pass `BUNNY_TOOL_SEARCH` in the runner request environment with
-the selected model ID, base URL, and namespace definitions. The runner
-checks the model and base URL against the selected route. An OpenAI
-Responses model with tool search capability uses hosted discovery on the
-official OpenAI endpoint or an upstream marked `hostedResponses: true`.
-Client discovery intersects each namespace with the available tool
-references and the existing allowlist.
+The host passes the selected model, base URL, and tool groups in the runner
+request. OpenAI Responses models use hosted tool search on the official
+endpoint or a gateway that the host marks as compatible.
 
-Calling `discover_tools` with a namespace activates its tools for the next
-model request. Ordinary tool execution and approval apply to those tools.
-Resuming with the same route and catalog restores previously loaded groups
-from successful discovery results in the saved session history.
+For client-side search, Bunny assigns a namespace and deferred exposure to
+configured tools already in the request's allowlist. Pi searches and activates
+individual matches. Bunny initializes the tool loadout from the saved Pi
+transcript and the current allowlist. The runner's ordinary tool execution
+and approval rules apply to the activated tools.

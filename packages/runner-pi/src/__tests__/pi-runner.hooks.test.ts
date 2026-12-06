@@ -250,13 +250,13 @@ describe("createPiRunner tool hooks (real pi session)", () => {
     expect(resumed).toContain("first");
   });
 
-  it("loads only the selected tool group and restores it in the same catalog on resume", async () => {
+  it("uses Pi tool search and restores only permitted tools on resume", async () => {
     const fake = await startServer(
       [
         {
           toolCall: {
-            name: "discover_tools",
-            arguments: { namespace: "image" },
+            name: "tool_search",
+            arguments: { query: "fixture lookup" },
           },
         },
         { toolCall: { name: "lookup", arguments: {} } },
@@ -302,12 +302,12 @@ describe("createPiRunner tool hooks (real pi session)", () => {
     expect(sessionId).toBeTruthy();
     const declaredTools = (index: number) =>
       fake.requests[index].tools?.map((tool) => tool.function.name);
-    expect(declaredTools(0)).toEqual(["read", "discover_tools"]);
-    expect(declaredTools(1)).toEqual(["read", "discover_tools", "lookup"]);
+    expect(declaredTools(0)).toEqual(["read", "tool_search"]);
+    expect(declaredTools(1)).toEqual(["read", "tool_search", "lookup"]);
     expect(toolResultText(fake.requests[2], "call_2")).toBe("fixture found");
 
     await runPi(fake, { ...options, sessionId });
-    expect(declaredTools(3)).toEqual(["read", "discover_tools", "lookup"]);
+    expect(declaredTools(3)).toEqual(["read", "tool_search", "lookup"]);
 
     await runPi(fake, { ...options, sessionId, allowedTools: ["read"] });
     expect(declaredTools(4)).toEqual(["read"]);
