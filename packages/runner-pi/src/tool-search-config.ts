@@ -1,9 +1,7 @@
 import { z } from "zod";
 
-export const toolSearchConfig = z
+const toolSearchConfig = z
   .object({
-    model: z.string().min(1),
-    baseUrl: z.url(),
     namespaces: z
       .array(
         z.object({
@@ -21,14 +19,6 @@ export const toolSearchConfig = z
         namespaces.reduce((count, { tools }) => count + tools.length, 0),
     "Namespaces and tool assignments must be unique",
   );
-
-export type ToolSearchNamespace = z.infer<
-  typeof toolSearchConfig
->["namespaces"][number];
-
-export function normalizeBaseUrl(url: string): string {
-  return url.replace(/\/+$/, "");
-}
 
 export function parseToolSearchConfig(value: string | undefined) {
   if (!value) return;

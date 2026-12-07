@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { getDeferredToolNamespaces } from "../client-tool-search.js";
 import type { PiToolRef } from "../tool-refs.js";
 
-it("defers only authorized tool refs on the configured Responses route", () => {
+it("defers only authorized tool refs on a resolved Responses route", () => {
   const model = getBuiltinModel("openai", "gpt-5.4")!;
   const toolRefs: PiToolRef[] = ["lookup", "restricted"].map((name) => ({
     name,
@@ -13,8 +13,6 @@ it("defers only authorized tool refs on the configured Responses route", () => {
   }));
   const namespace = { name: "fixtures", description: "Fixture tools" };
   const config = {
-    model: model.id,
-    baseUrl: model.baseUrl,
     namespaces: [{ ...namespace, tools: ["lookup", "restricted"] }],
   };
   expect(
@@ -24,8 +22,8 @@ it("defers only authorized tool refs on the configured Responses route", () => {
   ).toEqual(new Map([["lookup", namespace]]));
   expect(
     getDeferredToolNamespaces(
-      model,
-      JSON.stringify({ ...config, baseUrl: "https://other.example/v1" }),
+      { ...model, api: "google-generative-ai" },
+      JSON.stringify(config),
       toolRefs,
       ["lookup"],
     ).size,

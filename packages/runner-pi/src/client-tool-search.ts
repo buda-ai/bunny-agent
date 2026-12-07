@@ -5,10 +5,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { PiToolRef } from "./tool-refs.js";
-import {
-  normalizeBaseUrl,
-  parseToolSearchConfig,
-} from "./tool-search-config.js";
+import { parseToolSearchConfig } from "./tool-search-config.js";
 
 export const PI_TOOL_SEARCH = "tool_search";
 
@@ -24,8 +21,6 @@ export function getDeferredToolNamespaces(
     (model.api !== "openai-completions" &&
       model.api !== "openai-responses" &&
       model.api !== "anthropic-messages") ||
-    config.model !== model.id ||
-    normalizeBaseUrl(config.baseUrl) !== normalizeBaseUrl(model.baseUrl) ||
     !toolRefs?.length ||
     toolRefs.some((tool) => tool.name === PI_TOOL_SEARCH)
   ) {

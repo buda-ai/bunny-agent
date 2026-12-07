@@ -273,8 +273,6 @@ describe("createPiRunner tool hooks (real pi session)", () => {
         FAKEPROV_API_KEY: SECRET,
         FAKEPROV_BASE_URL: fake.baseUrl,
         BUNNY_TOOL_SEARCH: JSON.stringify({
-          model: "fake-model",
-          baseUrl: fake.baseUrl,
           namespaces: [
             {
               name: "image",

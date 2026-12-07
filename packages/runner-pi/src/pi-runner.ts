@@ -728,7 +728,7 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
         const allowedTools = normalizeAllowedTools(options.allowedTools);
         const deferredToolNamespaces = getDeferredToolNamespaces(
           model,
-          getEnvValue(options.env, "BUNNY_TOOL_SEARCH"),
+          options.env?.BUNNY_TOOL_SEARCH,
           options.toolRefs,
           allowedTools,
         );
