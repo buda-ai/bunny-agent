@@ -1,29 +1,11 @@
 import { createHash } from "node:crypto";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
-import { z } from "zod";
-
-const toolSearchConfig = z
-  .object({
-    model: z.string().min(1),
-    baseUrl: z.url(),
-    namespaces: z
-      .array(
-        z.object({
-          name: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
-          description: z.string().min(1),
-          tools: z.array(z.string().min(1)).min(1),
-        }),
-      )
-      .min(1),
-  })
-  .refine(
-    ({ namespaces }) =>
-      new Set(namespaces.map(({ name }) => name)).size === namespaces.length &&
-      new Set(namespaces.flatMap(({ tools }) => tools)).size ===
-        namespaces.reduce((count, { tools }) => count + tools.length, 0),
-    "Namespaces and tool assignments must be unique",
-  );
+import {
+  normalizeBaseUrl,
+  type ToolSearchNamespace,
+  toolSearchConfig,
+} from "./tool-search-config.js";
 
 type WireItem = Record<string, unknown> & {
   type: string;
@@ -40,10 +22,6 @@ type Replay = {
 };
 
 type SearchMessage = AssistantMessage & { openaiHostedToolSearch?: Replay };
-
-function normalizeBaseUrl(url: string): string {
-  return url.replace(/\/+$/, "");
-}
 
 function itemKey(item: WireItem): string | undefined {
   if (item.type === "function_call" || item.type === "custom_tool_call") {
@@ -127,7 +105,7 @@ function replaySearch(
 
 function configureTools(
   tools: WireItem[],
-  namespaces: z.infer<typeof toolSearchConfig>["namespaces"],
+  namespaces: ToolSearchNamespace[],
 ): WireItem[] {
   const functions = new Map(
     tools.flatMap((tool) =>

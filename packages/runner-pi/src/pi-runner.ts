@@ -20,6 +20,7 @@ import {
   type AgentSessionEvent,
   CONFIG_DIR_NAME,
   createAgentSession,
+  createToolSearchExtension,
   DefaultResourceLoader,
   getAgentDir,
   type InlineExtension,
@@ -34,6 +35,11 @@ import {
   citationSourceGuidance,
   createCitationSessionRegistry,
 } from "./citation-session-cache.js";
+import {
+  getDeferredToolNamespaces,
+  initializeToolSearch,
+  PI_TOOL_SEARCH,
+} from "./client-tool-search.js";
 import { buildImageEditTool, buildImageGenerateTool } from "./image-tools.js";
 import { createPiLiveController } from "./live-control.js";
 import {
@@ -65,6 +71,7 @@ import {
   createSecretGuardExtension,
 } from "./tool-overrides.js";
 import { buildToolDefinitionsFromRefs, type PiToolRef } from "./tool-refs.js";
+import { selectToolSearch } from "./tool-search-config.js";
 import { getUsageFromAgentEndMessages } from "./usage-metadata.js";
 
 const LOG_PREFIX = "[bunny-agent:pi]";
@@ -608,6 +615,8 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
           }
           model = registered;
         }
+        // Built-in model records are shared across runs.
+        model = { ...model };
         applyModelOverrides(model, provider, options.env);
 
         const forkFrom = options.forkFrom?.trim();
@@ -669,10 +678,6 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
           options.searchContractVersion === 1,
           sourceRegistry,
         );
-        const appendSystemPrompt =
-          [options.systemPrompt, citationGuidance]
-            .filter(Boolean)
-            .join("\n\n") || undefined;
         // Make `apply_patch` resolvable as a real shell command in bash
         // children. GPT-5.x chains it after other commands
         // (`cd x && apply_patch <<'PATCH'`), which the native tool below
@@ -723,10 +728,45 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
         }
 
         const allowedTools = normalizeAllowedTools(options.allowedTools);
-        const toolRefDefinitions =
-          options.toolRefs && options.toolRefs.length > 0
-            ? buildToolDefinitionsFromRefs(options.toolRefs)
-            : [];
+        const toolSearch = selectToolSearch(
+          model,
+          getEnvValue(options.env, "BUNNY_TOOL_SEARCH"),
+          getEnvValue(options.env, "BUNNY_OPENAI_TOOL_SEARCH"),
+          getEnvValue(options.env, "BUNNY_CLIENT_TOOL_SEARCH"),
+        );
+        const deferredToolNamespaces = getDeferredToolNamespaces(
+          model,
+          toolSearch.client,
+          options.toolRefs,
+          allowedTools,
+        );
+        const clientToolSearch = deferredToolNamespaces.size > 0;
+        const toolRefDefinitions = buildToolDefinitionsFromRefs(
+          options.toolRefs ?? [],
+        ).map((tool) => {
+          const namespace = deferredToolNamespaces.get(tool.name);
+          return namespace
+            ? { ...tool, exposure: "deferred" as const, namespace }
+            : tool;
+        });
+        const discoverableGroups = new Map(
+          [...deferredToolNamespaces.values()].map(({ name, description }) => [
+            name,
+            description,
+          ]),
+        );
+        const discoveryGuidance = clientToolSearch
+          ? [
+              "Use tool_search with relevant English keywords to find deferred tools in these groups:",
+              ...[...discoverableGroups].map(
+                ([name, description]) => `- ${name}: ${description}`,
+              ),
+            ].join("\n")
+          : undefined;
+        const appendSystemPrompt =
+          [options.systemPrompt, citationGuidance, discoveryGuidance]
+            .filter(Boolean)
+            .join("\n\n") || undefined;
 
         // Keep Pi's tool execution semantics aligned with Claude: non-yolo,
         // non-root runs gate tools through the file approval bridge, while
@@ -766,6 +806,7 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
               ? []
               : [createToolApprovalExtension(approvalGate)]),
             ...(mcpExtension ? [mcpExtension] : []),
+            ...(clientToolSearch ? [createToolSearchExtension()] : []),
           ],
         });
 
@@ -778,7 +819,10 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
           modelRuntime,
           resourceLoader,
           thinkingLevel,
-          tools: allowedTools,
+          tools:
+            allowedTools && clientToolSearch
+              ? [...allowedTools, PI_TOOL_SEARCH]
+              : allowedTools,
           customTools: [
             ...applyAllowedTools(customTools, allowedTools),
             ...toolRefDefinitions,
@@ -797,9 +841,11 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
 
         try {
           await session.bindExtensions({ mode: "print" });
+          if (clientToolSearch)
+            initializeToolSearch(session, deferredToolNamespaces);
           session.agent.streamFunction = withOpenAIHostedToolSearch(
             session.agent.streamFunction,
-            getEnvValue(options.env, "BUNNY_OPENAI_TOOL_SEARCH"),
+            toolSearch.hosted,
           );
         } catch (error) {
           await disposePiSession(session);
