@@ -22,6 +22,7 @@ export function getDeferredToolNamespaces(
   if (
     !config ||
     (model.api !== "openai-completions" &&
+      model.api !== "openai-responses" &&
       model.api !== "anthropic-messages") ||
     config.model !== model.id ||
     normalizeBaseUrl(config.baseUrl) !== normalizeBaseUrl(model.baseUrl) ||

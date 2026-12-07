@@ -3,5 +3,5 @@
 "@bunny-agent/runner-pi": patch
 ---
 
-Select native or client-side tool discovery from the resolved Pi route and
-expose only authorized tool groups on demand.
+Use Pi's built-in search to discover authorized deferred tools across OpenAI
+Responses, Chat Completions, and Anthropic Messages.

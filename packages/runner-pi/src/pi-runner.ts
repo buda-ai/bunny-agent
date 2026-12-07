@@ -47,7 +47,6 @@ import {
   type McpConfig,
   shouldEnableMcp,
 } from "./mcp-config.js";
-import { withOpenAIHostedToolSearch } from "./openai-tool-search.js";
 import {
   extractSessionContext,
   isSessionFileTooLarge,
@@ -71,7 +70,6 @@ import {
   createSecretGuardExtension,
 } from "./tool-overrides.js";
 import { buildToolDefinitionsFromRefs, type PiToolRef } from "./tool-refs.js";
-import { selectToolSearch } from "./tool-search-config.js";
 import { getUsageFromAgentEndMessages } from "./usage-metadata.js";
 
 const LOG_PREFIX = "[bunny-agent:pi]";
@@ -728,15 +726,9 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
         }
 
         const allowedTools = normalizeAllowedTools(options.allowedTools);
-        const toolSearch = selectToolSearch(
-          model,
-          getEnvValue(options.env, "BUNNY_TOOL_SEARCH"),
-          getEnvValue(options.env, "BUNNY_OPENAI_TOOL_SEARCH"),
-          getEnvValue(options.env, "BUNNY_CLIENT_TOOL_SEARCH"),
-        );
         const deferredToolNamespaces = getDeferredToolNamespaces(
           model,
-          toolSearch.client,
+          getEnvValue(options.env, "BUNNY_TOOL_SEARCH"),
           options.toolRefs,
           allowedTools,
         );
@@ -843,10 +835,6 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
           await session.bindExtensions({ mode: "print" });
           if (clientToolSearch)
             initializeToolSearch(session, deferredToolNamespaces);
-          session.agent.streamFunction = withOpenAIHostedToolSearch(
-            session.agent.streamFunction,
-            toolSearch.hosted,
-          );
         } catch (error) {
           await disposePiSession(session);
           throw error;
