@@ -13,8 +13,7 @@ const toolCall = { toolCall: { name: "lookup", arguments: {} } };
 const overflow = {
   error: {
     message:
-      "ContextWindowExceededError: This model's maximum input context is 200,000 tokens.",
-    code: "context_length_exceeded",
+      "litellm.ContextWindowExceededError: Context Window exceeded for given call. Input tokens: 201682. Maximum input tokens: 200000.",
   },
 };
 
@@ -76,14 +75,19 @@ describe("Pi gateway input ceiling", () => {
     const limit = 200_000;
     const lookups = 26;
     const inputLengths: number[] = [];
+    const summaryInputLengths: number[] = [];
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     fake = await startFakeOpenAiServer(
       (request) => {
-        if (isSummary(request))
-          return { text: "Completed the earlier lookups." };
         const tokens = Math.ceil(
           Buffer.byteLength(JSON.stringify(request)) / 4,
         );
+        if (isSummary(request)) {
+          summaryInputLengths.push(tokens);
+          return tokens >= limit
+            ? overflow
+            : { text: "Completed the earlier lookups." };
+        }
         inputLengths.push(tokens);
         if (tokens >= limit) return overflow;
         return inputLengths.length <= lookups
@@ -95,9 +99,11 @@ describe("Pi gateway input ceiling", () => {
 
     const chunks = (await run(fake, limit)).join("");
 
-    expect(fake.requests.some(isSummary)).toBe(true);
+    expect(summaryInputLengths.length).toBeGreaterThan(0);
     expect(inputLengths).toHaveLength(lookups + 1);
-    expect(Math.max(...inputLengths)).toBeLessThan(limit);
+    expect(Math.max(...inputLengths, ...summaryInputLengths)).toBeLessThan(
+      limit,
+    );
     expect(fake.toolRequests).toBe(lookups);
     expect(chunks).toContain("report ready");
     expect(chunks).not.toContain('"type":"error"');
@@ -113,17 +119,22 @@ describe("Pi gateway input ceiling", () => {
   }, 15_000);
 
   it.each([
-    false,
-    true,
-  ])("only retries the failed model call after overflow (still over limit: %s)", async (alwaysOverflow) => {
+    "recovered",
+    "retry rejected",
+    "summary rejected",
+  ])("recovers the failed model call without replaying tools (%s)", async (outcome) => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     let agentCalls = 0;
     fake = await startFakeOpenAiServer(
       (request) => {
-        if (isSummary(request)) return { text: "Two lookups completed." };
+        if (isSummary(request)) {
+          return outcome === "summary rejected"
+            ? overflow
+            : { text: "Two lookups completed." };
+        }
         agentCalls++;
         if (agentCalls <= 2) return toolCall;
-        if (agentCalls === 3 || alwaysOverflow) return overflow;
+        if (agentCalls === 3 || outcome === "retry rejected") return overflow;
         return { text: "report ready" };
       },
       { toolBody: "lookup output ".repeat(900) },
@@ -132,10 +143,18 @@ describe("Pi gateway input ceiling", () => {
     const chunks = (await run(fake)).join("");
 
     expect(fake.requests.some(isSummary)).toBe(true);
-    expect(agentCalls).toBe(4);
+    const summaryRejected = outcome === "summary rejected";
+    expect(agentCalls).toBe(summaryRejected ? 3 : 4);
     expect(fake.toolRequests).toBe(2);
-    expect(log.mock.calls.flat().join("\n")).toContain('"willRetry":true');
-    if (alwaysOverflow) {
+    const diagnostic = log.mock.calls.flat().join("\n");
+    expect(diagnostic).toContain('"reason":"overflow"');
+    if (summaryRejected) {
+      expect(diagnostic).toContain('"result":"failed"');
+      expect(diagnostic).not.toContain('"willRetry":true');
+    } else {
+      expect(diagnostic).toContain('"willRetry":true');
+    }
+    if (outcome !== "recovered") {
       expect(chunks).toContain('"type":"error"');
       expect(chunks).toContain("ContextWindowExceededError");
     } else {
