@@ -1,8 +1,18 @@
 diff --git a/dist/core/agent-session.js b/dist/core/agent-session.js
-index 11ab140cd4a227d03bf247de3b0d6a7197e892e0..e55ced5ed617cd06ed079e0ab741fff34d34c65a 100644
+index 11ab140cd4a227d03bf247de3b0d6a7197e892e0..e2135a81ff650f29008eaef72c83eaa3b6a0215d 100644
 --- a/dist/core/agent-session.js
 +++ b/dist/core/agent-session.js
-@@ -1420,14 +1420,16 @@ export class AgentSession {
+@@ -419,7 +419,8 @@ export class AgentSession {
+     _exceedsCompactionThreshold(model, projection) {
+         if (model.contextWindow <= 0)
+             return false;
+-        return shouldCompact(estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens, model.contextWindow, this.settingsManager.getCompactionSettings(this.model));
++        const estimate = estimateProjectedContextTokens(projection, this.sessionManager.getBranch(), model.bunnyUseConservativeTokenEstimate);
++        return shouldCompact(estimate.tokens, model.contextWindow, this.settingsManager.getCompactionSettings(this.model));
+     }
+     async _compactBeforeNextAssistantResponse(context) {
+         const projection = this.sessionManager.buildSessionProjection();
+@@ -1420,14 +1421,16 @@ export class AgentSession {
                  if (await this._handlePostAgentRun()) {
                      if (this._agentRunAbortRequested)
                          break;
@@ -21,7 +31,7 @@ index 11ab140cd4a227d03bf247de3b0d6a7197e892e0..e55ced5ed617cd06ed079e0ab741fff3
              }
          }
          finally {
-@@ -1497,6 +1499,20 @@ export class AgentSession {
+@@ -1497,6 +1500,20 @@ export class AgentSession {
              messages.unshift(updateMessage);
          return messages;
      }
@@ -42,7 +52,7 @@ index 11ab140cd4a227d03bf247de3b0d6a7197e892e0..e55ced5ed617cd06ed079e0ab741fff3
      async _handlePostAgentRun() {
          const message = this._lastAssistantMessage;
          const toolResults = this._lastAssistantToolResults;
-@@ -2374,11 +2390,19 @@ export class AgentSession {
+@@ -2374,11 +2391,19 @@ export class AgentSession {
          const messageModel = this._modelForMessage(assistantMessage);
          const sameModel = messageModel !== undefined;
          const contextWindow = (messageModel ?? this.model)?.contextWindow ?? 0;
@@ -67,7 +77,7 @@ index 11ab140cd4a227d03bf247de3b0d6a7197e892e0..e55ced5ed617cd06ed079e0ab741fff3
          if (assistantIsFromBeforeCompaction) {
              return false;
          }
-@@ -2386,12 +2410,9 @@ export class AgentSession {
+@@ -2386,12 +2411,9 @@ export class AgentSession {
          // A length stop is recoverable when output ended below the model's original desired limit,
          // independent of the configured context size or any context-clamped provider request limit.
          const currentProjection = this.sessionManager.buildSessionProjection();
@@ -80,6 +90,211 @@ index 11ab140cd4a227d03bf247de3b0d6a7197e892e0..e55ced5ed617cd06ed079e0ab741fff3
          const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
          const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry) => entry.type === "context_edit");
          const latestAssistantEdit = entriesAfterAssistant
+@@ -2501,8 +2523,12 @@ export class AgentSession {
+                 return false;
+             }
+             const pathEntries = this.sessionManager.getBranch();
+-            const preparation = prepareCompaction(pathEntries, settings);
++            const conservative = model.bunnyUseConservativeTokenEstimate;
++            const preparation = prepareCompaction(pathEntries, settings, conservative);
+             if (!preparation) {
++                if (conservative) {
++                    this._emit({ type: "compaction_end", reason, aborted: false, willRetry: false });
++                }
+                 return false;
+             }
+             abortController = new AbortController();
+@@ -2557,7 +2583,10 @@ export class AgentSession {
+             this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+             const newEntries = this.sessionManager.getEntries();
+             this._refreshFinalizedContext();
+-            const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
++            const projection = this.sessionManager.buildSessionProjection();
++            const estimatedTokensAfter = conservative
++                ? estimateProjectedContextTokens(projection, this.sessionManager.getBranch(), conservative).tokens
++                : estimateMessagesTokens(projection.messages);
+             // Get the saved compaction entry for the extension event
+             const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary);
+             if (this._extensionRunner && savedCompactionEntry) {
+diff --git a/dist/core/compaction/compaction.js b/dist/core/compaction/compaction.js
+index e4992e8d2bff8aa6d2a4b044c9cf571d9e7f2fa2..e6ae068a5c2ddfe0dd1ce98e3df25dbaeac4b1ce 100644
+--- a/dist/core/compaction/compaction.js
++++ b/dist/core/compaction/compaction.js
+@@ -107,12 +107,12 @@ function getLastAssistantUsageInfo(messages) {
+  * Estimate context tokens from messages, using the last assistant usage when available.
+  * If there are messages after the last usage, estimate their tokens with estimateTokens.
+  */
+-export function estimateContextTokens(messages) {
++export function estimateContextTokens(messages, conservative = false) {
+     const usageInfo = getLastAssistantUsageInfo(messages);
+     if (!usageInfo) {
+         let estimated = 0;
+         for (const message of messages) {
+-            estimated += estimateTokens(message);
++            estimated += estimateTokens(message, conservative);
+         }
+         return {
+             tokens: estimated,
+@@ -124,7 +124,7 @@ export function estimateContextTokens(messages) {
+     const usageTokens = calculateContextTokens(usageInfo.usage);
+     let trailingTokens = 0;
+     for (let i = usageInfo.index + 1; i < messages.length; i++) {
+-        trailingTokens += estimateTokens(messages[i]);
++        trailingTokens += estimateTokens(messages[i], conservative);
+     }
+     return {
+         tokens: usageTokens + trailingTokens,
+@@ -134,8 +134,8 @@ export function estimateContextTokens(messages) {
+     };
+ }
+ /** Estimate projected context without trusting usage captured before a later edit or compaction. */
+-export function estimateProjectedContextTokens(projection, branchEntries) {
+-    const estimate = estimateContextTokens(projection.messages);
++export function estimateProjectedContextTokens(projection, branchEntries, conservative = false) {
++    const estimate = estimateContextTokens(projection.messages, conservative);
+     if (estimate.lastUsageIndex !== null) {
+         let projectedMessageIndex = 0;
+         let usageEntryId;
+@@ -160,10 +160,10 @@ export function estimateProjectedContextTokens(projection, branchEntries) {
+             return estimate;
+     }
+     const currentSystem = getCurrentSystemMessage(projection.messages);
+-    let tokens = currentSystem ? estimateTokens(currentSystem) : 0;
++    let tokens = currentSystem ? estimateTokens(currentSystem, conservative) : 0;
+     for (const message of projection.messages) {
+         if (message.role !== "system")
+-            tokens += estimateTokens(message);
++            tokens += estimateTokens(message, conservative);
+     }
+     return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+ }
+@@ -179,14 +179,14 @@ export function shouldCompact(contextTokens, contextWindow, settings) {
+ // Cut point detection
+ // ============================================================================
+ const ESTIMATED_IMAGE_CHARS = 4800;
+-function estimateTextAndImageContentChars(content) {
++function estimateTextAndImageContentChars(content, measureLength) {
+     if (typeof content === "string") {
+-        return content.length;
++        return measureLength(content);
+     }
+     let chars = 0;
+     for (const block of content) {
+         if (block.type === "text" && block.text) {
+-            chars += block.text.length;
++            chars += measureLength(block.text);
+         }
+         else if (block.type === "image") {
+             chars += ESTIMATED_IMAGE_CHARS;
+@@ -195,56 +195,57 @@ function estimateTextAndImageContentChars(content) {
+     return chars;
+ }
+ /**
+- * Estimate token count for a message using chars/4 heuristic.
+- * This is conservative (overestimates tokens).
++ * Estimate token count from text length. A configured gateway uses UTF-8 bytes
++ * in place of JavaScript code units to better account for multilingual input.
+  */
+-export function estimateTokens(message) {
++export function estimateTokens(message, conservative = false) {
++    const measureLength = conservative ? (text) => Buffer.byteLength(text) : (text) => text.length;
+     let chars = 0;
+     switch (message.role) {
+         case "system": {
+             const system = message;
+-            chars = estimateTextAndImageContentChars(system.content);
++            chars = estimateTextAndImageContentChars(system.content, measureLength);
+             if (system.sections) {
+                 for (const section of Object.values(system.sections)) {
+                     if (section)
+-                        chars += section.length;
++                        chars += measureLength(section);
+                 }
+             }
+             if (system.toolsAdded)
+-                chars += JSON.stringify(system.toolsAdded).length;
++                chars += measureLength(JSON.stringify(system.toolsAdded));
+             return Math.ceil(chars / 4);
+         }
+         case "user": {
+-            chars = estimateTextAndImageContentChars(message.content);
++            chars = estimateTextAndImageContentChars(message.content, measureLength);
+             return Math.ceil(chars / 4);
+         }
+         case "assistant": {
+             const assistant = message;
+             for (const block of assistant.content) {
+                 if (block.type === "text") {
+-                    chars += block.text.length;
++                    chars += measureLength(block.text);
+                 }
+                 else if (block.type === "thinking") {
+-                    chars += block.thinking.length;
++                    chars += measureLength(block.thinking);
+                 }
+                 else if (block.type === "toolCall") {
+-                    chars += block.name.length + JSON.stringify(block.arguments).length;
++                    chars += measureLength(block.name) + measureLength(JSON.stringify(block.arguments));
+                 }
+             }
+             return Math.ceil(chars / 4);
+         }
+         case "custom":
+         case "toolResult": {
+-            chars = estimateTextAndImageContentChars(message.content);
++            chars = estimateTextAndImageContentChars(message.content, measureLength);
+             return Math.ceil(chars / 4);
+         }
+         case "bashExecution": {
+-            chars = message.command.length + message.output.length;
++            chars = measureLength(message.command) + measureLength(message.output);
+             return Math.ceil(chars / 4);
+         }
+         case "branchSummary":
+         case "compactionSummary": {
+-            chars = message.summary.length;
++            chars = measureLength(message.summary);
+             return Math.ceil(chars / 4);
+         }
+     }
+@@ -549,7 +550,7 @@ function findProjectedTurnStartIndex(entries, entryIndex, startIndex) {
+     }
+     return -1;
+ }
+-function findProjectedCutPoint(entries, startIndex, endIndex, keepRecentTokens) {
++function findProjectedCutPoint(entries, startIndex, endIndex, keepRecentTokens, conservative) {
+     const cutPoints = [];
+     for (let i = startIndex; i < endIndex; i++) {
+         const entry = entries[i];
+@@ -563,7 +564,7 @@ function findProjectedCutPoint(entries, startIndex, endIndex, keepRecentTokens)
+     let exceededBudget = false;
+     let cutIndex = cutPoints[0];
+     for (let i = endIndex - 1; i >= startIndex; i--) {
+-        const messageTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
++        const messageTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message, conservative), 0);
+         if (messageTokens === 0)
+             continue;
+         accumulatedTokens += messageTokens;
+@@ -603,7 +604,7 @@ function findProjectedCutPoint(entries, startIndex, endIndex, keepRecentTokens)
+         isSplitTurn: !startsTurn && turnStartIndex !== -1,
+     };
+ }
+-export function prepareCompaction(pathEntries, settings) {
++export function prepareCompaction(pathEntries, settings, conservative = false) {
+     if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
+         return undefined;
+     }
+@@ -621,8 +622,8 @@ export function prepareCompaction(pathEntries, settings) {
+         boundaryStart = prevCompactionIndex + 1;
+     }
+     const boundaryEnd = projectedEntries.length;
+-    const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
+-    const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
++    const tokensBefore = estimateProjectedContextTokens(projection, pathEntries, conservative).tokens;
++    const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens, conservative);
+     const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
+     if (!firstKeptEntry?.id)
+         return undefined;
 diff --git a/dist/core/system-prompt.js b/dist/core/system-prompt.js
 index 83bf10846ff4ea275e73b29c54739af89d8c6028..eb42d4da9b34b4b77c530c0d5fe3645dd675d5a7 100644
 --- a/dist/core/system-prompt.js
