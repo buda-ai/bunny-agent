@@ -11,7 +11,7 @@ export interface FakeChatRequest {
 
 export type FakeChatReply =
   | { text: string }
-  | { error: { message: string; code: string } }
+  | { error: { message: string; code?: string } }
   | { toolCall: { name: string; arguments: Record<string, unknown> } };
 
 export interface FakeOpenAiServer {
