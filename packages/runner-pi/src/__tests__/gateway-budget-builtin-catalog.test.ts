@@ -20,6 +20,7 @@ afterEach(async () => {
 it("a gateway input ceiling does not leak into Pi's shared built-in catalog", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   const catalog = getBuiltinModel("openai", "gpt-4.1");
+  if (!catalog) throw new Error("gpt-4.1 missing from Pi's built-in catalog");
   const originalWindow = catalog.contextWindow;
   const fake = await startFakeOpenAiServer(() => ({ text: "done" }));
   try {
@@ -40,6 +41,7 @@ it("a gateway input ceiling does not leak into Pi's shared built-in catalog", as
     await fake.close();
   }
   const after = getBuiltinModel("openai", "gpt-4.1");
+  if (!after) throw new Error("gpt-4.1 missing from Pi's built-in catalog");
   expect(after.contextWindow).toBe(originalWindow);
   expect(after.baseUrl).not.toContain("127.0.0.1");
   expect(
