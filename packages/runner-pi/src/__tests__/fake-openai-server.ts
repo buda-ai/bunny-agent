@@ -11,11 +11,13 @@ export interface FakeChatRequest {
 
 export type FakeChatReply =
   | { text: string }
+  | { error: { message: string; code?: string } }
   | { toolCall: { name: string; arguments: Record<string, unknown> } };
 
 export interface FakeOpenAiServer {
   baseUrl: string;
   requests: FakeChatRequest[];
+  toolRequests: number;
   close(): Promise<void>;
 }
 
@@ -29,6 +31,7 @@ export async function startFakeOpenAiServer(
   options: { toolBody?: string } = {},
 ): Promise<FakeOpenAiServer> {
   const requests: FakeChatRequest[] = [];
+  let toolRequests = 0;
   const server: Server = createServer((req, res) => {
     let body = "";
     req.on("data", (chunk) => {
@@ -36,12 +39,18 @@ export async function startFakeOpenAiServer(
     });
     req.on("end", () => {
       if (!req.url?.endsWith("/chat/completions")) {
+        toolRequests++;
         res.end(options.toolBody ?? "");
         return;
       }
       const request = JSON.parse(body) as FakeChatRequest;
       requests.push(request);
       const answer = reply(request, requests.length - 1);
+      if ("error" in answer) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: answer.error }));
+        return;
+      }
       const chunk = (delta: unknown, finishReason: string | null) =>
         `data: ${JSON.stringify({
           id: "chatcmpl-fake",
@@ -87,6 +96,9 @@ export async function startFakeOpenAiServer(
   return {
     baseUrl: `http://127.0.0.1:${address.port}/v1`,
     requests,
+    get toolRequests() {
+      return toolRequests;
+    },
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();

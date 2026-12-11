@@ -73,6 +73,44 @@ import { buildToolDefinitionsFromRefs, type PiToolRef } from "./tool-refs.js";
 import { getUsageFromAgentEndMessages } from "./usage-metadata.js";
 
 const LOG_PREFIX = "[bunny-agent:pi]";
+const INPUT_TOKEN_LIMIT_KEY = "BUNNY_PI_MAX_INPUT_TOKENS";
+
+function applyInputTokenLimit(
+  model: Model<Api>,
+  settingsManager: SettingsManager,
+  value: string | undefined,
+): number | undefined {
+  if (value === undefined) return undefined;
+  const limit = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error(
+      `Pi runner: ${INPUT_TOKEN_LIMIT_KEY} must be a positive integer.`,
+    );
+  }
+  const contextWindow = Math.min(limit, model.contextWindow);
+  model.contextWindow = contextWindow;
+  // The local Pi patch uses a UTF-8 estimate for tokens beyond the last
+  // reported usage on routes with an explicit input limit.
+  Object.assign(model, { bunnyUseConservativeTokenEstimate: true });
+  const settings = settingsManager.getCompactionSettings(model);
+  const targetHeadroom = Math.floor(contextWindow / 10);
+  settingsManager.applyOverrides({
+    compaction: {
+      modelOverrides: {
+        [`${model.provider}/${model.id}`]: {
+          // Keep room for request framing and estimation differences. Bound
+          // the reserve and retained tail on small gateway routes.
+          reserveTokens: Math.min(
+            Math.max(settings.reserveTokens, targetHeadroom),
+            Math.floor(contextWindow / 4),
+          ),
+          keepRecentTokens: Math.min(settings.keepRecentTokens, targetHeadroom),
+        },
+      },
+    },
+  });
+  return contextWindow;
+}
 
 export interface DynamicModelProfile {
   contextWindow: number;
@@ -801,6 +839,12 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
             ...(clientToolSearch ? [createToolSearchExtension()] : []),
           ],
         });
+        // The resource loader reloads Pi's settings from disk.
+        const inputTokenLimit = applyInputTokenLimit(
+          model,
+          settingsManager,
+          getEnvValue(options.env, INPUT_TOKEN_LIMIT_KEY),
+        );
 
         const { session } = await createAgentSession({
           cwd,
@@ -874,6 +918,25 @@ export function createPiRunner(options: PiRunnerOptions = {}): PiRunner {
           : undefined;
 
         const unsubscribe = session.subscribe((e) => {
+          if (inputTokenLimit !== undefined && e.type === "compaction_end") {
+            console.error(
+              `${LOG_PREFIX} context budget ${JSON.stringify({
+                runId: options.env?.BUNNY_PI_RUN_ID,
+                sessionId: session.sessionId,
+                model: modelSpec,
+                inputTokenLimit,
+                reason: e.reason,
+                result: e.result
+                  ? "compacted"
+                  : e.aborted
+                    ? "aborted"
+                    : "failed",
+                estimatedTokensBefore: e.result?.tokensBefore,
+                estimatedTokensAfter: e.result?.estimatedTokensAfter,
+                willRetry: e.willRetry,
+              })}`,
+            );
+          }
           eventQueue.push(e);
           notify();
         });
