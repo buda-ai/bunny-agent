@@ -9,12 +9,77 @@ import {
   type SandboxHandle,
   validateExecInput,
 } from "@bunny-agent/manager";
-import { Daytona, type Sandbox, type VolumeMount } from "@daytonaio/sdk";
+import { Daytona } from "@daytona/sdk";
+import {
+  ConflictError,
+  type CreateSandboxOptions,
+  DISABLED,
+  FeatureNotEnabledError,
+  FileAccessDeniedError,
+  NotFoundError,
+  type Sandbox,
+  type SandboxState,
+  SandboxTerminalStateError,
+  type VolumeMount,
+  type WaitResult,
+} from "@daytona/sdk/v2";
 
-/**
- * Type alias for VolumeMount configuration
- */
-type VolumeConfig = VolumeMount;
+type DaytonaClient = Daytona["v2"];
+
+/** Used without a `snapshot`: Daytona's default image has no Node.js to install the runner with. */
+const NODE_IMAGE = "node:24";
+
+/** Default time for a sandbox to start, including the wait for free capacity. */
+const DEFAULT_TIMEOUT_SECONDS = 300;
+
+/** Extra time for the client, so that Daytona gives up first and says why. */
+const TIMEOUT_MARGIN_SECONDS = 10;
+
+/** The longest lifetime and the longest wait for free capacity that Daytona allows. */
+const ONE_DAY_SECONDS = 24 * 60 * 60;
+
+/** How long an attach tries again when another one is in its way. */
+const RETRY_TIMEOUT_MS = 10_000;
+
+/** The sandbox is on its way up and has not run yet. */
+const STARTING_STATES: readonly SandboxState[] = [
+  "queued",
+  "creating",
+  "starting",
+];
+
+/** The sandbox can never run again. */
+const GONE_STATES: readonly SandboxState[] = [
+  "error",
+  "destroying",
+  "destroyed",
+];
+
+/** 409: another client was faster. A failed start is a ConflictError as well. */
+function isConflict(error: unknown): boolean {
+  return (
+    error instanceof ConflictError &&
+    !(error instanceof SandboxTerminalStateError)
+  );
+}
+
+/** Repeat `action` for a while, as long as it fails with an error that `canRetry` accepts. */
+async function withRetry<T>(
+  canRetry: (error: unknown) => boolean,
+  action: () => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + RETRY_TIMEOUT_MS;
+  while (true) {
+    try {
+      return await action();
+    } catch (error) {
+      if (!canRetry(error) || Date.now() >= deadline) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+}
 
 /**
  * Options for creating a DaytonaSandbox instance
@@ -22,9 +87,11 @@ type VolumeConfig = VolumeMount;
 export interface DaytonaSandboxOptions {
   /** Daytona API key (defaults to DAYTONA_API_KEY env var) */
   apiKey?: string;
-  /** Daytona API URL (defaults to DAYTONA_API_URL env var) */
-  apiUrl?: string;
-  /** Timeout in seconds (0 means no timeout, default is 60) */
+  /**
+   * Seconds a sandbox may take to start, including the wait for free capacity
+   * (default: 300, 0 means as long as Daytona allows: one day).
+   * A new sandbox that does not run in time is deleted.
+   */
   timeout?: number;
   /** Path to template directory to upload */
   templatesPath?: string;
@@ -36,13 +103,15 @@ export interface DaytonaSandboxOptions {
    * Auto-stop interval in minutes (0 means disabled).
    * Default is 15 minutes.
    * The sandbox will automatically stop after being idle for this duration.
+   * Daytona also ends every sandbox one day after it was last started or attached.
    */
   autoStopInterval?: number;
   /**
    * Auto-delete interval in minutes.
-   * - Negative value: disabled (default)
-   * - 0: delete immediately upon stopping
-   * - Positive value: delete after being stopped for this many minutes
+   * - Negative value: disabled, a stopped sandbox is started again on attach
+   * - 0: delete instead of stopping (default)
+   * - Positive value: delete this many minutes later than it would have stopped.
+   *   Daytona has no timer for stopped sandboxes, so it keeps running until then.
    */
   autoDeleteInterval?: number;
   /**
@@ -54,10 +123,12 @@ export interface DaytonaSandboxOptions {
   name?: string;
 
   /**
-   * Daytona snapshot name to use.
-   * If provided, uses a custom snapshot with pre-installed dependencies.
+   * Name or ID of the Daytona image to use, called a snapshot on Daytona v0.
+   * If provided, uses a custom image with pre-installed dependencies.
    * This skips npm install for claude-agent-sdk and runner-cli.
-   * Create snapshot: daytona snapshot push bunny-agent-base:0.1.0 --name bunny-agent-base
+   * Create it with `make daytona` in docker/bunny-agent-claude. Image names have
+   * no "/" or ":", so "vikadata/bunny-agent:0.1.0" stands for the image
+   * "vikadata-bunny-agent-0.1.0".
    */
   snapshot?: string;
 
@@ -77,7 +148,7 @@ export interface DaytonaSandboxOptions {
 }
 
 /**
- * Daytona-based sandbox implementation.
+ * Daytona-based sandbox implementation, on Daytona v2.
  *
  * This adapter supports sandbox reuse based on sandbox name.
  * When a name is provided, it will attempt to get an existing sandbox
@@ -86,7 +157,6 @@ export interface DaytonaSandboxOptions {
  */
 export class DaytonaSandbox implements SandboxAdapter {
   private readonly apiKey?: string;
-  private readonly apiUrl?: string;
   private readonly timeout: number;
   private readonly templatesPath?: string;
   private readonly volumeName?: string;
@@ -103,14 +173,14 @@ export class DaytonaSandbox implements SandboxAdapter {
 
   constructor(options: DaytonaSandboxOptions = {}) {
     this.apiKey = options.apiKey ?? process.env.DAYTONA_API_KEY;
-    this.apiUrl = options.apiUrl ?? process.env.DAYTONA_API_URL;
-    this.timeout = options.timeout ?? 0;
+    this.timeout =
+      (options.timeout ?? DEFAULT_TIMEOUT_SECONDS) || ONE_DAY_SECONDS;
     this.templatesPath = options.templatesPath;
     this.volumeName = options.volumeName;
     this.volumeMountPath = options.volumeMountPath ?? "/bunny-agent";
     // Default auto-stop to 15 minutes
     this.autoStopInterval = options.autoStopInterval ?? 15;
-    // Default auto-delete to disabled (-1),
+    // Default auto-delete to right away (0)
     this.autoDeleteInterval = options.autoDeleteInterval ?? 0;
     this.name = options.name;
     this.snapshot = options.snapshot;
@@ -134,13 +204,14 @@ export class DaytonaSandbox implements SandboxAdapter {
 
   /**
    * Get the runner command to execute in the sandbox.
-   * Snapshot uses image's bunny-agent; otherwise npm-installed runner-cli.
+   * Snapshot uses image's bunny-agent; otherwise npm-installed runner-cli,
+   * which publishes its bin as `bunny-agent-runner`.
    */
   getRunnerCommand(): string[] {
     if (this.snapshot) {
       return ["bunny-agent", "run"];
     }
-    return [`${this.workdir}/node_modules/.bin/bunny-agent`, "run"];
+    return [`${this.workdir}/node_modules/.bin/bunny-agent-runner`, "run"];
   }
 
   getHandle(): SandboxHandle | null {
@@ -159,137 +230,20 @@ export class DaytonaSandbox implements SandboxAdapter {
       return this.currentHandle;
     }
 
-    const daytona = new Daytona({
-      apiKey: this.apiKey,
-      apiUrl: this.apiUrl,
+    const client = new Daytona({ apiKey: this.apiKey }).v2;
+
+    // Another attach can create the volume or the sandbox at the same time. The
+    // search finds a new sandbox only after about a second, and until then
+    // Daytona refuses a create with the same name but other options.
+    const { sandbox, isNew } = await withRetry(isConflict, async () => {
+      const existing = this.name
+        ? await this.findSandbox(client, this.name)
+        : undefined;
+      return {
+        sandbox: existing ?? (await this.createNewSandbox(client)),
+        isNew: !existing,
+      };
     });
-
-    // Use this.name if provided
-    const sandboxName = this.name;
-    console.log(`[Daytona] Attaching sandbox with name: ${sandboxName}`);
-
-    // Get or create volume if volumeName is provided
-    let volumes: VolumeConfig[] | undefined;
-    if (this.volumeName) {
-      console.log(`[Daytona] Getting/creating volume: ${this.volumeName}`);
-      let volume = await daytona.volume.get(this.volumeName, true);
-
-      // Wait for volume to be ready
-      const maxWaitMs = 30000;
-      const startTime = Date.now();
-      while (volume.state !== "ready" && Date.now() - startTime < maxWaitMs) {
-        console.log(`[Daytona] Volume state: ${volume.state}, waiting...`);
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        volume = await daytona.volume.get(this.volumeName, false);
-      }
-
-      if (volume.state !== "ready") {
-        throw new Error(
-          `Volume '${this.volumeName}' failed to become ready. State: ${volume.state}`,
-        );
-      }
-
-      volumes = [{ volumeId: volume.id, mountPath: this.volumeMountPath }];
-      console.log(
-        `[Daytona] Using volume ${volume.id} at ${this.volumeMountPath}`,
-      );
-    }
-
-    let sandbox: Sandbox;
-    let needsInit = false;
-
-    // Try to get existing sandbox by name
-    if (sandboxName) {
-      console.log(
-        `[Daytona] Looking for existing sandbox with name: ${sandboxName}`,
-      );
-
-      try {
-        const existingSandbox = await daytona.get(sandboxName);
-        console.log(
-          `[Daytona] Found existing sandbox: ${existingSandbox.id}, state: ${existingSandbox.state}`,
-        );
-
-        // Handle different sandbox states
-        if (existingSandbox.state === "started") {
-          // Sandbox is ready to use
-          console.log(
-            `[Daytona] Reusing running sandbox: ${existingSandbox.id}`,
-          );
-          sandbox = existingSandbox;
-          // Refresh activity to prevent auto-stop
-          await sandbox.refreshActivity();
-        } else if (
-          existingSandbox.state === "stopped" ||
-          existingSandbox.state === "stopping"
-        ) {
-          // Sandbox needs to be started
-          console.log(
-            `[Daytona] Starting stopped sandbox: ${existingSandbox.id}`,
-          );
-          await existingSandbox.start(this.timeout);
-          sandbox = existingSandbox;
-        } else if (existingSandbox.state === "archived") {
-          // Archived sandbox - start it (Daytona will unarchive automatically)
-          console.log(
-            `[Daytona] Starting archived sandbox: ${existingSandbox.id}`,
-          );
-          await existingSandbox.start(this.timeout);
-          sandbox = existingSandbox;
-        } else if (existingSandbox.state === "error") {
-          // Error state - check if recoverable
-          if (existingSandbox.recoverable) {
-            console.log(
-              `[Daytona] Recovering sandbox from error: ${existingSandbox.id}`,
-            );
-            await existingSandbox.recover(this.timeout);
-            sandbox = existingSandbox;
-          } else {
-            // Non-recoverable error - delete and create new
-            console.log(
-              `[Daytona] Deleting non-recoverable sandbox: ${existingSandbox.id}`,
-            );
-            await existingSandbox.delete();
-            sandbox = await this.createNewSandbox(
-              daytona,
-              volumes,
-              sandboxName,
-            );
-            needsInit = true;
-          }
-        } else if (existingSandbox.state === "starting") {
-          // Wait for it to finish starting
-          console.log(
-            `[Daytona] Waiting for sandbox to start: ${existingSandbox.id}`,
-          );
-          await existingSandbox.waitUntilStarted(this.timeout);
-          sandbox = existingSandbox;
-        } else {
-          // Unknown state - create new sandbox
-          console.log(
-            `[Daytona] Unknown sandbox state: ${existingSandbox.state}, creating new sandbox`,
-          );
-          sandbox = await this.createNewSandbox(daytona, volumes, sandboxName);
-          needsInit = true;
-        }
-
-        // If sandbox exists, it's already initialized (files are in volume)
-        // Only initialize if we're creating a new sandbox
-      } catch (_error) {
-        // get() throws if not found, create new sandbox with the name
-        console.log(
-          `[Daytona] Sandbox "${sandboxName}" not found, creating new one`,
-        );
-        sandbox = await this.createNewSandbox(daytona, volumes, sandboxName);
-        needsInit = true;
-      }
-    } else {
-      // No name provided - always create new sandbox
-      console.log(`[Daytona] No name provided, creating new sandbox`);
-      sandbox = await this.createNewSandbox(daytona, volumes, sandboxName);
-      needsInit = true;
-    }
-
     console.log(`[Daytona] Sandbox ${sandbox.id} ready`);
 
     const handle = new DaytonaHandle(
@@ -299,30 +253,33 @@ export class DaytonaSandbox implements SandboxAdapter {
       this.workdir,
     );
 
-    // Initialize sandbox if needed (upload files, install dependencies)
-    // Files are stored in volume, so existing sandboxes don't need re-initialization
-    if (needsInit) {
-      await this.initializeSandbox(handle);
-    } else if (this.snapshot) {
-      // For existing sandbox with snapshot, copy template files from /opt/bunny-agent/templates
-      console.log(
-        `[Daytona] Copying template files from snapshot for existing sandbox`,
-      );
-      await handle.runCommand(
-        `if [ -d "/opt/bunny-agent/templates" ]; then ` +
-          `cp -r /opt/bunny-agent/templates/. ${this.workdir}/ 2>/dev/null && ` +
-          `echo "Template files copied"; ` +
-          `fi`,
-      );
-    }
+    try {
+      await this.prepareWorkdir(handle);
 
-    // Upload template files if templatesPath is provided (overrides snapshot templates)
-    if (this.templatesPath && fs.existsSync(this.templatesPath)) {
-      const templateFiles = this.collectFiles(this.templatesPath, "");
-      console.log(
-        `[Daytona] Uploading ${templateFiles.length} template files to ${this.workdir}`,
-      );
-      await handle.upload(templateFiles, this.workdir);
+      // Files are kept with the sandbox, so existing ones don't need re-initialization
+      if (isNew) {
+        await this.initializeSandbox(handle);
+      } else if (this.snapshot) {
+        // For existing sandbox with snapshot, copy template files from /opt/bunny-agent/templates
+        console.log(
+          `[Daytona] Copying template files from snapshot for existing sandbox`,
+        );
+        await handle.runCommand(
+          `if [ -d "/opt/bunny-agent/templates" ]; then ` +
+            `cp -r /opt/bunny-agent/templates/. ${this.workdir}/ 2>/dev/null && ` +
+            `echo "Template files copied"; ` +
+            `fi`,
+        );
+      }
+
+      // Upload template files if templatesPath is provided (overrides snapshot templates)
+      await this.uploadTemplates(handle);
+    } catch (error) {
+      // The next attach would find a half-initialized sandbox by its name
+      if (isNew) {
+        await this.discardSandbox(client, sandbox.id);
+      }
+      throw error;
     }
 
     // Store the handle
@@ -332,58 +289,224 @@ export class DaytonaSandbox implements SandboxAdapter {
   }
 
   /**
-   * Create a new sandbox with the configured settings
+   * Find the sandbox with this name and make sure that it runs.
+   * Returns undefined if there is none, or none that can run again.
    */
-  private async createNewSandbox(
-    daytona: Daytona,
-    volumes?: VolumeConfig[],
-    name?: string,
-  ): Promise<Sandbox> {
-    // Use provided name parameter, fallback to this.name
-    const sandboxName = name || this.name;
-    console.log(
-      `[Daytona] Creating new sandbox${sandboxName ? ` with name "${sandboxName}"` : ""}${this.snapshot ? `, snapshot="${this.snapshot}"` : ""}, autoStopInterval=${this.autoStopInterval}min, autoDeleteInterval=${this.autoDeleteInterval}min`,
-    );
-
-    const createParams: {
-      name?: string;
-      language: string;
-      volumes?: typeof volumes;
-      envVars?: Record<string, string>;
-      autoStopInterval: number;
-      autoDeleteInterval: number;
-      snapshot?: string;
-    } = {
-      name: sandboxName,
-      language: "typescript",
-      volumes,
-      envVars: this.env,
-      autoStopInterval: this.autoStopInterval,
-      autoDeleteInterval: this.autoDeleteInterval,
-    };
-
-    // Use custom snapshot if provided (pre-installed dependencies)
-    if (this.snapshot) {
-      createParams.snapshot = this.snapshot;
+  private async findSandbox(
+    client: DaytonaClient,
+    name: string,
+  ): Promise<Sandbox | undefined> {
+    console.log(`[Daytona] Looking for existing sandbox with name: ${name}`);
+    const [sandbox] = await client.findByName(name);
+    if (!sandbox) {
+      return undefined;
     }
 
-    const sandbox = await daytona.create(createParams, {
-      timeout: this.timeout,
-    });
-    await sandbox.start();
+    try {
+      // The search can be a few seconds behind
+      await sandbox.refreshData();
+    } catch (error) {
+      if (error instanceof NotFoundError) {
+        return undefined;
+      }
+      throw error;
+    }
+    console.log(
+      `[Daytona] Found existing sandbox: ${sandbox.id}, state: ${sandbox.state}`,
+    );
+
+    if (GONE_STATES.includes(sandbox.state)) {
+      // Until it is deleted, a create with the same name returns this sandbox
+      await sandbox.delete();
+      return undefined;
+    }
+    await this.ensureStarted(sandbox);
+    return sandbox;
+  }
+
+  /**
+   * Start an existing sandbox, or wait for a start that is already on its way.
+   */
+  private async ensureStarted(sandbox: Sandbox): Promise<void> {
+    const timeoutSeconds = this.timeout + TIMEOUT_MARGIN_SECONDS;
+
+    if (sandbox.state === "started") {
+      // Commands reset only the idle timeout, so start the lifetime over as well
+      await sandbox.updateLifecyclePolicy({ timeoutSeconds: ONE_DAY_SECONDS });
+      await sandbox.resetIdleTimer();
+      return;
+    }
+
+    if (sandbox.state === "stopping" || sandbox.state === "pausing") {
+      await sandbox.wait({
+        until: ["started", "stopped", "paused"],
+        timeoutSeconds,
+      });
+    }
+
+    // A sandbox that waits for free capacity can still read "stopped".
+    // Daytona refuses a second start then.
+    if (!sandbox.startPending && !STARTING_STATES.includes(sandbox.state)) {
+      console.log(`[Daytona] Starting ${sandbox.state} sandbox: ${sandbox.id}`);
+      const options = { timeoutSeconds, queueTimeoutSeconds: this.timeout };
+      try {
+        await (sandbox.state === "paused"
+          ? sandbox.resume(options)
+          : sandbox.start(options));
+        return;
+      } catch (error) {
+        if (!isConflict(error)) {
+          throw error;
+        }
+      }
+    }
+
+    console.log(`[Daytona] Waiting for sandbox to start: ${sandbox.id}`);
+    await sandbox.wait({ until: "started", timeoutSeconds });
+  }
+
+  /**
+   * Create a new sandbox with the configured settings
+   */
+  private async createNewSandbox(client: DaytonaClient): Promise<Sandbox> {
+    const image = this.snapshot
+      ? this.snapshot.replace(/[^\w.-]/g, "-")
+      : (await client.images.pull(NODE_IMAGE, { timeoutSeconds: this.timeout }))
+          .id;
+    console.log(
+      `[Daytona] Creating new sandbox${this.name ? ` with name "${this.name}"` : ""}, image="${this.snapshot ? image : NODE_IMAGE}", autoStopInterval=${this.autoStopInterval}min, autoDeleteInterval=${this.autoDeleteInterval}min`,
+    );
+
+    const sandbox = await client
+      .create(image, {
+        name: this.name,
+        env: this.env,
+        volumes: await this.getVolumeMounts(client),
+        ...this.getLifecycle(),
+        // Without a limit, Daytona keeps a create waiting for free capacity for a day
+        createTimeoutSeconds: this.timeout,
+        waitSeconds: this.timeout + TIMEOUT_MARGIN_SECONDS,
+      })
+      .catch(async (error) => {
+        if (error instanceof SandboxTerminalStateError) {
+          await this.discardSandbox(client, error.sandboxId);
+        }
+        throw error;
+      });
+
+    // create() also returns a sandbox that is still waiting when the time is up
+    if (sandbox.state !== "started") {
+      if (STARTING_STATES.includes(sandbox.state)) {
+        await this.discardSandbox(client, sandbox.id);
+      }
+      throw new Error(
+        `Daytona sandbox ${sandbox.id} did not start within ${this.timeout}s (state: ${sandbox.state})`,
+      );
+    }
 
     console.log(`[Daytona] Sandbox ${sandbox.id} created and started`);
     return sandbox;
   }
 
-  private async initializeSandbox(handle: DaytonaHandle): Promise<void> {
-    // Step 0: Create workspace directory
-    console.log(`[Daytona] Creating workspace directory: ${this.workdir}`);
-    const mkdirResult = await handle.runCommand(`mkdir -p ${this.workdir}`);
-    if (mkdirResult.exitCode !== 0) {
-      console.log(`[Daytona] mkdir warning: ${mkdirResult.stderr}`);
+  /**
+   * Delete a new sandbox that is of no use. Left alone, it could still start
+   * later and cost money, or be returned by the next create with its name.
+   */
+  private async discardSandbox(
+    client: DaytonaClient,
+    sandboxId: string,
+  ): Promise<void> {
+    await client.delete(sandboxId).catch((error) => {
+      console.warn(
+        `[Daytona] Could not delete sandbox ${sandboxId}: ${error.message}`,
+      );
+    });
+  }
+
+  /**
+   * Get or create the volume if volumeName is provided
+   */
+  private async getVolumeMounts(
+    client: DaytonaClient,
+  ): Promise<VolumeMount[] | undefined> {
+    const name = this.volumeName;
+    if (!name) {
+      return undefined;
+    }
+    console.log(`[Daytona] Getting/creating volume: ${name}`);
+    const volume = await client.volumes
+      .get(name, { create: true })
+      .catch((error) => {
+        // Not every organization can create disk volumes, the default type
+        if (error instanceof FeatureNotEnabledError) {
+          return client.volumes.create({ name, type: "bucket" });
+        }
+        throw error;
+      });
+    console.log(
+      `[Daytona] Using ${volume.type} volume ${volume.id} at ${this.volumeMountPath}`,
+    );
+    return [{ volumeId: volume.id, mountPath: this.volumeMountPath }];
+  }
+
+  /**
+   * Translate the auto-stop and auto-delete intervals. A Daytona v2 sandbox has
+   * an idle timeout and a lifetime instead, each with one action. The lifetime
+   * cannot be turned off, and is only 5 minutes unless it is set.
+   */
+  private getLifecycle(): Pick<
+    CreateSandboxOptions,
+    "persistent" | "lifecyclePolicy"
+  > {
+    const persistent = this.autoDeleteInterval !== 0;
+    const idleMinutes =
+      this.autoStopInterval + Math.max(this.autoDeleteInterval, 0);
+    return {
+      persistent,
+      lifecyclePolicy: {
+        timeoutSeconds: ONE_DAY_SECONDS,
+        onTimeout: persistent ? "stop" : "delete",
+        ...(this.autoStopInterval > 0
+          ? {
+              idleExpirySeconds: idleMinutes * 60,
+              onIdleTimeout: this.autoDeleteInterval < 0 ? "stop" : "delete",
+            }
+          : { idleExpirySeconds: DISABLED }),
+      },
+    };
+  }
+
+  /**
+   * Create the workdir and make sure that the image's user can write to it and
+   * to the volume. A disk volume belongs to root after every create and start.
+   */
+  private async prepareWorkdir(handle: DaytonaHandle): Promise<void> {
+    const workdir = posixShellQuote(this.workdir);
+    const volume = this.volumeName && posixShellQuote(this.volumeMountPath);
+
+    const check = await handle.runCommand(
+      `mkdir -p ${workdir} 2>/dev/null; ` +
+        `[ -w ${workdir} ] ${volume ? `&& [ -w ${volume} ] ` : ""}|| { id -u; exit 1; }`,
+    );
+    if (check.exitCode === 0) {
+      return;
     }
 
+    const user = check.stdout.trim();
+    console.log(`[Daytona] Giving ${this.workdir} to user ${user}`);
+    const result = await handle.runCommand(
+      `mkdir -p ${workdir} && chown ${user} ${workdir}` +
+        (volume ? ` && chown -R ${user} ${volume}` : ""),
+      { user: "root" },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Failed to prepare ${this.workdir}: ${result.stderr || result.stdout}`,
+      );
+    }
+  }
+
+  private async initializeSandbox(handle: DaytonaHandle): Promise<void> {
     // If using custom snapshot with pre-installed dependencies - no npm install needed
     if (this.snapshot) {
       console.log(
@@ -413,7 +536,7 @@ export class DaytonaSandbox implements SandboxAdapter {
 
       const installResult = await handle.runCommand(
         `cd ${this.workdir} && npm install --no-audit --no-fund --prefer-offline @bunny-agent/runner-cli@latest 2>&1`,
-        10 * 60,
+        { timeoutSec: 10 * 60 },
       );
       if (installResult.exitCode !== 0) {
         console.error(
@@ -427,19 +550,32 @@ export class DaytonaSandbox implements SandboxAdapter {
         `[Daytona] Successfully installed @bunny-agent/runner-cli to ${this.workdir}`,
       );
     }
+  }
 
-    // Upload template to workdir (where runner will execute)
-    if (this.templatesPath && fs.existsSync(this.templatesPath)) {
-      const templateFiles = this.collectFiles(this.templatesPath, "");
-      console.log(
-        `[Daytona] Uploading ${templateFiles.length} template files to ${this.workdir}`,
-      );
-      await handle.upload(templateFiles, this.workdir);
-    } else if (this.templatesPath) {
+  /**
+   * Upload the templates to the workdir (where runner will execute). A bucket
+   * volume refuses to write a file that is open elsewhere, for example while
+   * another attach uploads the same templates, so try again for a while.
+   */
+  private async uploadTemplates(handle: DaytonaHandle): Promise<void> {
+    if (!this.templatesPath) {
+      return;
+    }
+    if (!fs.existsSync(this.templatesPath)) {
       console.warn(
         `[Daytona] Template path specified but not found: ${this.templatesPath}`,
       );
+      return;
     }
+
+    const templateFiles = this.collectFiles(this.templatesPath, "");
+    console.log(
+      `[Daytona] Uploading ${templateFiles.length} template files to ${this.workdir}`,
+    );
+    await withRetry(
+      (error) => error instanceof FileAccessDeniedError,
+      () => handle.upload(templateFiles, this.workdir),
+    );
   }
 
   private collectFiles(
@@ -533,69 +669,44 @@ class DaytonaHandle implements SandboxHandle {
 
   /**
    * Run a command and wait for completion (used internally)
-   * Uses session-based execution to avoid executeCommand hanging issues
    * @param cmd - Command to execute
-   * @param timeoutSec - Timeout in seconds (default: 300 = 5 minutes for npm installs)
+   * @param options.timeoutSec - Timeout in seconds (default: 300 = 5 minutes)
+   * @param options.user - User that runs the command (default: the image's user)
    */
   async runCommand(
     cmd: string,
-    timeoutSec = 300,
+    { timeoutSec = 300, user }: { timeoutSec?: number; user?: string } = {},
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     console.log(`[Daytona] runCommand: ${cmd}`);
-
-    const sessionId = `init-${Date.now()}-${Math.random().toString(36).substring(7)}`;
-
-    try {
-      // Create a session for this command
-      await this.sandbox.process.createSession(sessionId);
-
-      // Execute command in session
-      const response = await this.sandbox.process.executeSessionCommand(
-        sessionId,
-        { command: cmd },
-        timeoutSec,
-      );
-
-      console.log(`[Daytona] runCommand completed: exit=${response.exitCode}`);
-      return {
-        exitCode: response.exitCode ?? 0,
-        stdout: response.stdout || response.output || "",
-        stderr: response.stderr || "",
-      };
-    } finally {
-      // Clean up session
-      try {
-        await this.sandbox.process.deleteSession(sessionId);
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+    const result = await this.sandbox.exec(cmd, {
+      executionTimeoutSeconds: timeoutSec,
+      user,
+    });
+    console.log(
+      `[Daytona] runCommand completed: exit=${result.exitCode}, reason=${result.reason}`,
+    );
+    return {
+      // There is no exit code after a timeout
+      exitCode: result.exitCode ?? -1,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    };
   }
 
   exec(command: string[], opts?: ExecOptions): AsyncIterable<Uint8Array> {
-    const sandbox = this.sandbox;
-    const signal = opts?.signal;
-
     // Merge sandbox-level env with call-level env (call-level takes precedence)
     // Add NODE_PATH so Node can find packages installed in workspace
     // Add PATH so shell can find bunny-agent command
+    // Add IS_SANDBOX because Claude Code refuses to skip permissions as root,
+    // the default user, without it
     const envWithNodePath: Record<string, string> = {
       NODE_PATH: `${this.workdir}/node_modules`,
       PATH: `${this.workdir}/node_modules/.bin:/usr/local/bin:/usr/bin:/bin`,
+      IS_SANDBOX: "1",
       ...this.sandboxEnv,
       ...opts?.env,
     };
-
-    // Build environment exports for shell
-    const envExports = Object.entries(envWithNodePath)
-      .map(([k, v]) => `export ${k}=${posixShellQuote(v)}`)
-      .join(" && ");
-
-    // Build shell-safe command string with proper escaping
-    const baseCommand = this.buildShellCommand(command);
     validateExecInput(command, envWithNodePath);
-    const diagnostics = new ExecDiagnostics(envWithNodePath);
-    const shellCommand = `cd ${posixShellQuote(opts?.cwd ?? this.workdir)} && ${envExports} && ${baseCommand}`;
 
     // Debug: log environment variables being passed to sandbox
     console.log(
@@ -607,198 +718,127 @@ class DaytonaHandle implements SandboxHandle {
       !!envWithNodePath.ANTHROPIC_API_KEY,
     );
 
-    const sessionId = `session-${Date.now()}-${Math.random().toString(36).substring(7)}`;
-    console.log("[Daytona] Session ID:", sessionId);
+    return this.streamCommand(
+      this.buildShellCommand(command),
+      envWithNodePath,
+      opts,
+    );
+  }
 
-    return {
-      [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
-        const chunks: Uint8Array[] = [];
-        let finished = false;
-        let error: Error | null = null;
-        let resolveNext: (() => void) | null = null;
+  private async *streamCommand(
+    shellCommand: string,
+    env: Record<string, string>,
+    opts?: ExecOptions,
+  ): AsyncGenerator<Uint8Array> {
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      return;
+    }
+    // Redact the caller's values only: IS_SANDBOX would redact every "1"
+    const diagnostics = new ExecDiagnostics({
+      ...this.sandboxEnv,
+      ...opts?.env,
+    });
+    const encoder = new TextEncoder();
+    let result: WaitResult | undefined;
+    let stopCommand: (() => Promise<void>) | undefined;
 
-        // Monitor abort signal and kill the session
-        const abortHandler = async () => {
-          console.log(
-            "[Daytona] Abort signal received, terminating session...",
-          );
-          console.log("[Daytona] Session ID:", sessionId);
+    try {
+      const command = await this.sandbox.process.start(shellCommand, {
+        cwd: opts?.cwd ?? this.workdir,
+        env,
+        executionTimeoutSeconds: (opts?.timeout ?? 0) / 1000,
+      });
+      console.log("[Daytona] Command started, id:", command.id);
 
-          finished = true;
-          error = new Error("Operation aborted");
-          error.name = "AbortError";
+      let stopped: Promise<void> | undefined;
+      stopCommand = () => {
+        stopped ??= command
+          .kill({ signal: "TERM", escalateAfterSeconds: 5 })
+          .catch(() => console.error("[Daytona] Failed to stop command"));
+        return stopped;
+      };
+      // Listen on the signal as well: the caller may not be reading when it
+      // aborts, or may have stopped reading before
+      signal?.addEventListener("abort", stopCommand, { once: true });
 
-          // Kill the session directly
-          try {
-            await sandbox.process.deleteSession(sessionId);
-            console.log("[Daytona] Session deleted successfully");
-          } catch {
-            console.error("[Daytona] Failed to delete session");
-          }
-
-          if (resolveNext) {
-            resolveNext();
-            resolveNext = null;
-          }
-        };
-
-        if (signal) {
-          console.log("[Daytona] Adding abort signal listener");
-          signal.addEventListener("abort", abortHandler);
-        } else {
-          console.log("[Daytona] No signal provided");
+      for await (const event of command.streamLogs({ signal })) {
+        if (event.type === "log" && event.frame.channel === "stdout") {
+          yield encoder.encode(event.frame.data);
+        } else if (event.type === "log" && event.frame.channel === "stderr") {
+          diagnostics.append(event.frame.data);
+        } else if (event.type === "warning") {
+          console.warn(`[Daytona] Output was lost: ${event.message}`);
+        } else if (event.type === "state") {
+          // The command has ended. Do not wait for background processes that
+          // it left behind and that keep its output open.
+          result = event.result;
+          break;
         }
+      }
+      result ??= await command.wait({ signal });
+      signal?.removeEventListener("abort", stopCommand);
+    } catch (err) {
+      await stopCommand?.();
+      if (signal?.aborted) {
+        console.log("[Daytona] Command execution aborted by user");
+        return;
+      }
+      const error = diagnostics.failure(err);
+      console.error("[Daytona] Command execution error:", error.message);
+      throw error;
+    }
 
-        // Start async execution
-        (async () => {
-          try {
-            // Create session first
-            await sandbox.process.createSession(sessionId);
-
-            const result = await sandbox.process.executeSessionCommand(
-              sessionId,
-              { command: shellCommand, runAsync: true },
-            );
-
-            if (!result.cmdId) {
-              throw new Error("No command ID returned from async execution");
-            }
-
-            console.log("[Daytona] Command started, cmdId:", result.cmdId);
-
-            await sandbox.process.getSessionCommandLogs(
-              sessionId,
-              result.cmdId,
-              (chunk: string) => {
-                chunks.push(new TextEncoder().encode(chunk));
-                if (resolveNext) {
-                  resolveNext();
-                  resolveNext = null;
-                }
-              },
-              (chunk: string) => {
-                diagnostics.append(chunk);
-              },
-            );
-
-            // getSessionCommandLogs() resolves to void — it does not report
-            // the exit code — so a nonzero exit must be fetched separately
-            // via getSessionCommand(); without this, a deterministic
-            // failure (bad command, nonzero exit) looked identical to a
-            // clean stream end.
-            const finishedCommand = await sandbox.process.getSessionCommand(
-              sessionId,
-              result.cmdId,
-            );
-            console.log(
-              "[Daytona] Command completed, exitCode:",
-              finishedCommand.exitCode,
-            );
-
-            if (finishedCommand.exitCode !== 0) {
-              error = new SandboxExecError(
-                `Command exited with code ${finishedCommand.exitCode}`,
-                {
-                  code: "nonzero_exit",
-                  exitCode: finishedCommand.exitCode,
-                  stderr: diagnostics.text(),
-                },
-              );
-            } else {
-              finished = true;
-            }
-            if (resolveNext) {
-              (resolveNext as () => void)();
-              resolveNext = null;
-            }
-          } catch (err) {
-            error = diagnostics.failure(err);
-            if (error.name === "AbortError") {
-              console.log("[Daytona] Command execution aborted by user");
-            } else {
-              console.error(
-                "[Daytona] Command execution error:",
-                error.message,
-              );
-            }
-            if (resolveNext) {
-              (resolveNext as () => void)();
-              resolveNext = null;
-            }
-          } finally {
-            // Cleanup session
-            sandbox.process.deleteSession(sessionId).catch(() => {
-              // Ignore cleanup errors
-            });
-            // Remove event listener when iterator completes
-            if (signal) {
-              signal.removeEventListener("abort", abortHandler);
-            }
-          }
-        })();
-
-        return {
-          async next(): Promise<IteratorResult<Uint8Array>> {
-            while (true) {
-              // Check if signal is aborted and no more chunks
-              if (signal?.aborted && chunks.length === 0) {
-                console.log("[Daytona] Signal aborted, stopping iteration");
-                return { value: undefined, done: true };
-              }
-
-              if (chunks.length > 0) {
-                return { value: chunks.shift()!, done: false };
-              }
-
-              if (finished) {
-                return { value: undefined, done: true };
-              }
-
-              if (error) {
-                throw error;
-              }
-
-              // Wait for next chunk
-              await new Promise<void>((resolve) => {
-                resolveNext = resolve;
-              });
-            }
-          },
-        };
-      },
-    };
+    console.log("[Daytona] Command completed, exitCode:", result.exitCode);
+    if (result.exitCode !== 0) {
+      throw new SandboxExecError(
+        result.exitCode === undefined
+          ? `Command ended without an exit code (${result.reason})`
+          : `Command exited with code ${result.exitCode}`,
+        {
+          code: result.reason === "timed_out" ? "timeout" : "nonzero_exit",
+          exitCode: result.exitCode,
+          signal: result.signal,
+          stderr: diagnostics.text(),
+        },
+      );
+    }
   }
 
   async upload(
     files: Array<{ path: string; content: Uint8Array | string }>,
     targetDir: string,
   ): Promise<void> {
-    // Batch upload all files
-    const filesToUpload = files.map((file) => ({
-      source:
-        file.content instanceof Uint8Array
-          ? Buffer.from(file.content)
-          : Buffer.from(file.content, "utf-8"),
-      destination: `${targetDir}/${file.path}`,
-    }));
-
-    // Use longer timeout (300s) for large file uploads
-    await this.sandbox.fs.uploadFiles(filesToUpload, 300);
+    if (files.length === 0) {
+      return;
+    }
+    const { errors } = await this.sandbox.fs.writeMany(
+      Object.fromEntries(
+        files.map((file) => [
+          this.resolvePath(targetDir, file.path),
+          typeof file.content === "string"
+            ? new TextEncoder().encode(file.content)
+            : file.content,
+        ]),
+      ),
+    );
+    if (errors.length > 0) {
+      throw new Error(`Failed to upload to ${targetDir}: ${errors.join("; ")}`);
+    }
   }
 
   async readFile(filePath: string): Promise<string> {
-    // Use runCommand helper which returns { stdout, stderr, exitCode }
-    const result = await this.runCommand(`cat ${filePath}`);
-    if (result.exitCode !== 0) {
-      throw new Error(
-        `Failed to read file ${filePath}: ${result.stderr || result.stdout}`,
-      );
-    }
-    return result.stdout;
+    const bytes = await this.sandbox.fs.readBytes(this.resolvePath(filePath));
+    return new TextDecoder().decode(bytes);
+  }
+
+  /** Daytona takes only absolute paths; others are relative to the workdir. */
+  private resolvePath(...paths: string[]): string {
+    return path.posix.resolve(this.workdir, ...paths);
   }
 
   async destroy(): Promise<void> {
     // Daytona sandbox lifecycle is managed by the platform, no manual cleanup needed
-    // The sandbox will auto-stop and auto-delete based on configured intervals
+    // The sandbox will stop or be deleted based on the configured intervals
   }
 }
