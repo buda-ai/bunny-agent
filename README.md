@@ -220,7 +220,7 @@ Use the SDK to embed Bunny Agent in any product — a **Next.js SaaS**, an **Ele
 |---------|----------|-------|
 | **Sandock** | ⭐ NVMe SSD · POSIX filesystem · coding-agent optimised · from $5/mo | API key from [sandock.ai](https://sandock.ai) |
 | **E2B** | Managed cloud sandboxes | API key from [e2b.dev](https://e2b.dev) |
-| **Daytona** | Enterprise / self-hosted | API key from [daytona.io](https://daytona.io) |
+| **Daytona** | Cloud VMs that can stop and start again | API key from [app.daytona.com](https://app.daytona.com/dashboard/keys) |
 | **Local** | Development, no cloud needed | No key required |
 
 Switch with one import — the rest of your code stays unchanged.

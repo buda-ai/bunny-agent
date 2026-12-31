@@ -25,18 +25,21 @@ FULL_IMAGE = $(if $(TEMPLATE),$(IMAGE_NAME)-$(TEMPLATE):$(IMAGE_TAG),$(IMAGE_NAM
 # Daytona snapshot name (same as image name)
 DAYTONA_SNAPSHOT = $(FULL_IMAGE)
 
+# Published Docker image that the Daytona snapshot starts from
+# (default: the vikadata/bunny-agent image with the version of apps/runner-cli)
+DAYTONA_BASE_IMAGE ?=
+
 # E2B template alias (with template: vikadata/sandagent-researcher, without: vikadata/sandagent)
 E2B_ALIAS = $(if $(TEMPLATE),$(IMAGE_NAME)-$(TEMPLATE),$(IMAGE_NAME))
 
-# Resource configuration
+# Resource configuration (E2B)
 CPU ?= 2
 MEMORY ?= 4
-DISK ?= 8
 
 # Force mode (delete existing before create)
 FORCE ?= false
 
-.PHONY: help build daytona daytona-dockerfile e2b image image-local image-local-push image-push clean check-docker check-daytona install-daytona list
+.PHONY: help build daytona e2b image image-local image-local-push image-push clean check-docker check-daytona install-daytona list
 
 help:
 	@echo "SandAgent Claude Docker Image Builder"
@@ -46,8 +49,7 @@ help:
 	@echo ""
 	@echo "Targets:"
 	@echo "  build              Build Docker image locally (Daytona/E2B naming)"
-	@echo "  daytona            Deploy to Daytona (build + push)"
-	@echo "  daytona-dockerfile Deploy to Daytona (use Dockerfile directly)"
+	@echo "  daytona            Build the snapshot on Daytona (no Docker needed)"
 	@echo "  e2b                Deploy to E2B"
 	@echo "  image              Build Docker image (default: vikadata/sandagent:0.1.0)"
 	@echo "  image-local        Build image from local monorepo (Dockerfile.local, no npm)"
@@ -62,10 +64,10 @@ help:
 	@echo "Options:"
 	@echo "  IMAGE_TAG=x.y.z    Image version tag (default: $(IMAGE_TAG))"
 	@echo "  TEMPLATE=name      Include template (e.g., researcher, coder, analyst)"
-	@echo "  CPU=n              CPU cores (default: $(CPU))"
-	@echo "  MEMORY=n           Memory in GB (default: $(MEMORY))"
-	@echo "  DISK=n             Disk in GB (default: $(DISK))"
+	@echo "  CPU=n              CPU cores, for E2B (default: $(CPU))"
+	@echo "  MEMORY=n           Memory in GB, for E2B (default: $(MEMORY))"
 	@echo "  FORCE=true         Delete existing snapshot before creating"
+	@echo "  DAYTONA_BASE_IMAGE=ref  Published image for the Daytona snapshot"
 	@echo ""
 	@echo "Image Naming (IMAGE_NAME=$(IMAGE_NAME)):"
 	@echo "  Without TEMPLATE:  $(IMAGE_NAME):$(IMAGE_TAG)"
@@ -102,7 +104,7 @@ check-daytona:
 # Install/upgrade Daytona CLI
 install-daytona:
 	@echo "Installing Daytona CLI..."
-	@curl -sf -L https://download.daytona.io/daytona/install.sh | sudo bash
+	@curl -fsSL https://github.com/daytona/clients/releases/latest/download/install.sh | sh
 	@echo ""
 	@echo "✅ Daytona CLI installed"
 	@daytona version
@@ -120,20 +122,17 @@ build: check-docker
 	@echo ""
 	@echo "✅ Image built: $(FULL_IMAGE)"
 
-# Deploy to Daytona using local image
-daytona: check-docker check-daytona build
+# Build the snapshot on Daytona, from the published Docker image
+daytona:
 	@echo ""
 	@echo "Deploying to Daytona..."
 	@echo "  Snapshot: $(DAYTONA_SNAPSHOT)"
-	@echo "  Image: $(FULL_IMAGE)"
-	@echo "  Resources: $(CPU) CPU, $(MEMORY)GB RAM, $(DISK)GB disk"
 	@echo ""
 	@if [ -z "$$DAYTONA_API_KEY" ]; then \
 		echo "❌ DAYTONA_API_KEY not set"; \
 		echo "   Set in .env file or: export DAYTONA_API_KEY=dtn_***"; \
 		exit 1; \
 	fi; \
-	daytona login --api-key "$$DAYTONA_API_KEY" >/dev/null 2>&1 || true; \
 	FORCE_FLAG=""; \
 	if [ "$(FORCE)" = "true" ]; then \
 		FORCE_FLAG="--force"; \
@@ -141,37 +140,9 @@ daytona: check-docker check-daytona build
 	cd "$(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))" && \
 	npx tsx build-daytona-snapshot.ts \
 		--name "$(DAYTONA_SNAPSHOT)" \
-		--image "$(FULL_IMAGE)" \
-		--cpu $(CPU) \
-		--memory $(MEMORY) \
-		--disk $(DISK) \
+		$(if $(DAYTONA_BASE_IMAGE),--image "$(DAYTONA_BASE_IMAGE)") \
+		$(if $(TEMPLATE),--template "$(TEMPLATE)") \
 		$$FORCE_FLAG
-
-# Deploy to Daytona using Dockerfile directly (no local build)
-daytona-dockerfile: check-daytona
-	@echo ""
-	@echo "Deploying to Daytona (from Dockerfile)..."
-	@echo "  Snapshot: $(DAYTONA_SNAPSHOT)"
-	@echo "  Resources: $(CPU) CPU, $(MEMORY)GB RAM, $(DISK)GB disk"
-	@echo ""
-	@if [ -z "$$DAYTONA_API_KEY" ]; then \
-		echo "❌ DAYTONA_API_KEY not set"; \
-		echo "   Set in .env file or: export DAYTONA_API_KEY=dtn_***"; \
-		exit 1; \
-	fi; \
-	daytona login --api-key "$$DAYTONA_API_KEY" >/dev/null 2>&1 || true; \
-	if [ -n "$(TEMPLATE)" ]; then \
-		./generate-dockerfile.sh $(TEMPLATE); \
-		daytona snapshot create $(DAYTONA_SNAPSHOT) \
-			--dockerfile .build-context/Dockerfile \
-			--cpu $(CPU) --memory $(MEMORY) --disk $(DISK); \
-	else \
-		daytona snapshot create $(DAYTONA_SNAPSHOT) \
-			--dockerfile ./Dockerfile \
-			--cpu $(CPU) --memory $(MEMORY) --disk $(DISK); \
-	fi
-	@echo ""
-	@echo "✅ Snapshot created: $(DAYTONA_SNAPSHOT)"
 
 # Deploy to E2B
 e2b:
@@ -240,7 +211,7 @@ image-push: check-docker
 list:
 	@echo "Daytona Snapshots:"
 	@echo "=================="
-	@daytona snapshot list 2>/dev/null || echo "Failed to list snapshots. Check DAYTONA_API_KEY."
+	@daytona image list 2>/dev/null || echo "Failed to list snapshots. Check the CLI version (2.x) and DAYTONA_API_KEY."
 
 # Clean up
 clean:

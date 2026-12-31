@@ -12,6 +12,9 @@ const config = {
   turbopack: {
     root: path.resolve(__dirname, "../.."),
   },
+  // The minifier breaks a string in one of its dependencies (tar), and the
+  // chunk then fails to load
+  serverExternalPackages: ["@daytona/sdk"],
   transpilePackages: [
     "@bunny-agent/core",
     "@bunny-agent/sdk",

@@ -3,7 +3,7 @@
 # Compatible with both Daytona Snapshots and E2B custom templates
 #
 # E2B: Use Template.fromDockerfile() to parse this Dockerfile
-# Daytona: Use daytona snapshot push or daytona snapshot create --dockerfile
+# Daytona: Use `make daytona`, which starts from the published image
 
 FROM node:24-slim
 

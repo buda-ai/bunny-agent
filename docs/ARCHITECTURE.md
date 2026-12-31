@@ -226,5 +226,5 @@ packages/
 ├── sandbox-sandock → sandock SDK
 ├── sandbox-local   → manager (LocalMachine — host exec, NO isolation)
 ├── sandbox-srt     → sandbox-local + @anthropic-ai/sandbox-runtime (OS-level local isolation)
-└── sandbox-daytona → @daytonaio/sdk
+└── sandbox-daytona → @daytona/sdk
 ```

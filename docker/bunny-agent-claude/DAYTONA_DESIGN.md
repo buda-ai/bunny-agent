@@ -111,7 +111,6 @@ if (this.snapshot) {
 ### 基础镜像（无模板）
 
 ```bash
-make build
 make daytona
 # → bunny-agent-claude:0.1.2
 ```
@@ -125,9 +124,10 @@ make daytona TEMPLATE=researcher
 
 ### 构建过程
 
-1. `generate-dockerfile.sh` 生成 Dockerfile，包含模板 COPY 指令
-2. Docker 构建镜像，依赖和模板安装到 `/opt/bunny-agent`
-3. `daytona snapshot push` 推送镜像到 Daytona
+`build-daytona-snapshot.ts` asks Daytona to build an image, which is what Daytona v2 calls a snapshot:
+
+1. It starts from the published `vikadata/bunny-agent` image, which has the dependencies in `/opt/bunny-agent`
+2. It adds the template files to `/opt/bunny-agent/templates`
 
 ## 使用方式
 
@@ -174,9 +174,9 @@ A: 不会。用户在 `/workspace` 中创建/修改的文件都保存在 Volume 
 
 ### Q: 如何更新依赖版本？
 
-A: 修改 Dockerfile 中的版本号，重新构建镜像和 snapshot：
+A: Build the snapshot again from a newer published image:
 ```bash
-make daytona TEMPLATE=researcher IMAGE_TAG=0.2.0 FORCE=true
+make daytona TEMPLATE=researcher IMAGE_TAG=0.2.0 DAYTONA_BASE_IMAGE=vikadata/bunny-agent:<version> FORCE=true
 ```
 
 ## 相关文件

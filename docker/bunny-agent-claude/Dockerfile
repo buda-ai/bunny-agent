@@ -4,7 +4,7 @@
 # Compatible with both Daytona Snapshots and E2B custom templates
 #
 # E2B: Use Template.fromDockerfile() to parse this Dockerfile
-# Daytona: Use daytona snapshot push or daytona snapshot create --dockerfile
+# Daytona: Use `make daytona`, which starts from the published image
 #
 # Build with BuildKit (default in Docker 23+): enables apt cache mounts for faster rebuilds.
 # First build is still slow: `playwright install --with-deps chromium` pulls many .deb packages.

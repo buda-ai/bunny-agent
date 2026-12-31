@@ -1,100 +1,113 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import type { SandboxExecError as SandboxExecErrorType } from "@bunny-agent/manager";
 import { describe, expect, it, vi } from "vitest";
 
 /**
  * Real-execution integration tests for `DaytonaHandle.exec()`.
  *
- * Mocks only the `@daytonaio/sdk` boundary and wires
- * `sandbox.process.executeSessionCommand`/`getSessionCommandLogs`/
- * `getSessionCommand` to actually run the generated shell command string
- * through Node's real `child_process` via `/bin/sh -c`, so the adapter's
- * quoting/escaping and exit-code retrieval (via the separate
- * `getSessionCommand` call, since `getSessionCommandLogs` itself resolves
- * to `void`) are exercised against real POSIX shell semantics instead of
- * string assertions against the built command.
+ * Mocks only the `@daytona/sdk` boundary and wires `sandbox.process.start` to
+ * actually run the generated shell command string through Node's real
+ * `child_process` via `/bin/sh -c`, so the adapter's quoting/escaping, its
+ * env/cwd channels and its exit-code handling are exercised against real POSIX
+ * shell semantics instead of string assertions against the built command.
  *
- * All fixtures are harmless (`echo`, `printf`, `exit N`, a bogus binary
- * name) — no destructive commands, no real Daytona network calls.
+ * All fixtures are harmless (`echo`, `printf`, `sleep`, `exit N`, a bogus
+ * binary name) — no destructive commands, no real Daytona network calls.
  */
 
-interface SessionProcessMock {
-  createSession: ReturnType<typeof vi.fn>;
-  executeSessionCommand: ReturnType<typeof vi.fn>;
-  getSessionCommandLogs: ReturnType<typeof vi.fn>;
-  getSessionCommand: ReturnType<typeof vi.fn>;
-  deleteSession: ReturnType<typeof vi.fn>;
+interface StartOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  executionTimeoutSeconds?: number;
 }
 
-/** Runs `cmd` for real via `/bin/sh -c`, replaying output through the same callback shape the Daytona SDK uses, and records the real exit code for a later `getSessionCommand` lookup. */
-function createRealSessionProcess(): SessionProcessMock {
-  const exitCodeByCmdId = new Map<string, number | null>();
-  let nextCmdId = 0;
+/** Runs `command` for real and reports it with the events that the Daytona SDK streams. */
+function startRealProcess(command: string, options: StartOptions) {
+  const child = spawn("/bin/sh", ["-c", command], {
+    cwd: options.cwd,
+    env: options.env,
+    detached: true,
+  });
+  const events: unknown[] = [];
+  const updates = new EventEmitter();
+  const push = (event: unknown) => {
+    events.push(event);
+    updates.emit("update");
+  };
+  let timedOut = false;
+  let ended = false;
+  const end = (exitCode: number | null, signal: string | null) => {
+    if (ended) return;
+    ended = true;
+    push({
+      type: "state",
+      result: {
+        reason: timedOut ? "timed_out" : signal ? "signaled" : "exited",
+        ...(exitCode !== null ? { exitCode } : {}),
+        ...(signal ? { signal: signal.replace("SIG", "") } : {}),
+      },
+    });
+  };
+
+  for (const channel of ["stdout", "stderr"] as const) {
+    child[channel].setEncoding("utf8");
+    child[channel].on("data", (data) =>
+      push({ type: "log", frame: { channel, data } }),
+    );
+  }
+  // Like Daytona, report the end soon after the shell exits, although
+  // background processes can keep the output open.
+  child.on("exit", (...status) => setTimeout(() => end(...status), 200));
+  child.on("close", (...status) => {
+    end(...status);
+    push({ type: "eof" });
+  });
+  if (options.executionTimeoutSeconds) {
+    setTimeout(() => {
+      timedOut = true;
+      killGroup(child, "SIGKILL");
+    }, options.executionTimeoutSeconds * 1000);
+  }
 
   return {
-    createSession: vi.fn().mockResolvedValue(undefined),
-    executeSessionCommand: vi.fn(
-      (_sessionId: string, req: { command: string; runAsync?: boolean }) => {
-        if (!req.runAsync) {
-          // Used by attach()'s own init commands (mkdir, chmod, etc.) in
-          // the synchronous form — resolve immediately, exit 0.
-          return Promise.resolve({
-            exitCode: 0,
-            stdout: "",
-            stderr: "",
-            output: "",
-          });
+    id: "proc-1",
+    child,
+    kill: vi.fn(async ({ signal }: { signal: string }) =>
+      killGroup(child, `SIG${signal}` as NodeJS.Signals),
+    ),
+    async *streamLogs({ signal }: { signal?: AbortSignal } = {}) {
+      while (true) {
+        while (events.length > 0) {
+          const event = events.shift() as { type: string };
+          yield event;
+          if (event.type === "eof") return;
         }
-        const cmdId = `cmd-${nextCmdId++}`;
-        return Promise.resolve({ cmdId, command: req.command });
-      },
-    ),
-    getSessionCommandLogs: vi.fn(
-      (
-        _sessionId: string,
-        cmdId: string,
-        onStdout: (chunk: string) => void,
-        onStderr: (chunk: string) => void,
-      ) => {
-        return new Promise<void>((resolve, reject) => {
-          // cmdId encodes which executeSessionCommand call this belongs to;
-          // the actual command string isn't passed here by the real SDK
-          // either — it's resolved from the stored session command, so we
-          // look it up the same way: via a side-channel map populated by
-          // executeSessionCommand's mock closure (set below via `commandByCmdId`).
-          const cmd = commandByCmdId.get(cmdId);
-          if (cmd === undefined) {
-            reject(new Error(`Unknown cmdId: ${cmdId}`));
-            return;
-          }
-          const child = spawn("/bin/sh", ["-c", cmd]);
-          child.stdout.setEncoding("utf8");
-          child.stderr.setEncoding("utf8");
-          child.stdout.on("data", onStdout);
-          child.stderr.on("data", onStderr);
-          child.on("error", (err) => reject(err));
-          child.on("close", (code) => {
-            exitCodeByCmdId.set(cmdId, code);
-            resolve();
-          });
-        });
-      },
-    ),
-    getSessionCommand: vi.fn((_sessionId: string, cmdId: string) => {
-      return Promise.resolve({
-        id: cmdId,
-        exitCode: exitCodeByCmdId.get(cmdId),
-      });
-    }),
-    deleteSession: vi.fn().mockResolvedValue(undefined),
+        await once(updates, "update", { signal });
+      }
+    },
   };
 }
 
-// executeSessionCommand only returns `{ cmdId, command }` — getSessionCommandLogs
-// needs the original command string to actually run it, so this side-channel
-// map mirrors what the real Daytona backend does internally (store the
-// command keyed by cmdId), without baking that into the mock's closures above.
-const commandByCmdId = new Map<string, string>();
+function killGroup(child: ChildProcess, signal: NodeJS.Signals) {
+  if (child.exitCode === null && child.signalCode === null) {
+    process.kill(-child.pid!, signal);
+  }
+}
+
+/** A process that reports the given events without running anything. */
+function fakeProcess(...events: unknown[]) {
+  return {
+    id: "proc-fake",
+    kill: vi.fn().mockResolvedValue(undefined),
+    async *streamLogs() {
+      for (const event of events) {
+        if (event instanceof Error) throw event;
+        yield event;
+      }
+    },
+  };
+}
 
 /**
  * Builds a DaytonaSandbox whose underlying client actually runs shell
@@ -104,37 +117,24 @@ const commandByCmdId = new Map<string, string>();
  */
 async function createRealShellSandbox(workdir?: string) {
   vi.resetModules();
-  commandByCmdId.clear();
-  const sessionProcess = createRealSessionProcess();
-  const originalExecuteSessionCommand = sessionProcess.executeSessionCommand;
-  sessionProcess.executeSessionCommand = vi.fn(
-    async (sessionId: string, req: { command: string; runAsync?: boolean }) => {
-      const result = await originalExecuteSessionCommand(sessionId, req);
-      if (req.runAsync && result.cmdId) {
-        commandByCmdId.set(result.cmdId, req.command);
-      }
-      return result;
-    },
+  const start = vi.fn(async (command: string, options: StartOptions) =>
+    startRealProcess(command, options),
   );
 
   const mockSandbox = {
     id: "real-daytona-1",
     state: "started",
-    start: vi.fn().mockResolvedValue(undefined),
-    refreshActivity: vi.fn().mockResolvedValue(undefined),
-    waitUntilStarted: vi.fn().mockResolvedValue(undefined),
-    recover: vi.fn().mockResolvedValue(undefined),
-    delete: vi.fn().mockResolvedValue(undefined),
-    process: sessionProcess,
+    refreshData: vi.fn().mockResolvedValue(undefined),
+    updateLifecyclePolicy: vi.fn().mockResolvedValue({}),
+    resetIdleTimer: vi.fn().mockResolvedValue({}),
+    // Used by attach() to prepare the workdir
+    exec: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" }),
+    process: { start },
   };
 
-  vi.doMock("@daytonaio/sdk", () => ({
+  vi.doMock("@daytona/sdk", () => ({
     Daytona: vi.fn().mockImplementation(() => ({
-      get: vi.fn().mockResolvedValue(mockSandbox),
-      create: vi.fn().mockResolvedValue(mockSandbox),
-      volume: {
-        get: vi.fn().mockResolvedValue({ id: "volume-1", state: "ready" }),
-      },
+      v2: { findByName: vi.fn().mockResolvedValue([mockSandbox]) },
     })),
   }));
 
@@ -142,19 +142,14 @@ async function createRealShellSandbox(workdir?: string) {
   const { SandboxExecError } = await import("@bunny-agent/manager");
   process.env.DAYTONA_API_KEY = "test-api-key";
   // `name` + an already-"started" mock sandbox makes attach() skip
-  // initializeSandbox() entirely (see attach()'s `needsInit` branch) —
+  // initializeSandbox() entirely (see attach()'s `existing` branch) —
   // these tests only exercise exec(), not sandbox initialization/npm
   // install. Skipping init also makes it safe to pass a malicious
-  // `workdir`: NODE_PATH/PATH are derived from `this.workdir`
-  // (`PATH: \`${this.workdir}/node_modules/.bin:...\``), and `opts?.env` is
-  // spread *before* those hardcoded keys in exec(), so a caller-supplied
-  // env value is always overwritten — workdir is the only value that
-  // actually flows unescaped into the shell string's env-export line.
-  // initializeSandbox() itself also interpolates `this.workdir` unescaped
-  // into other shell commands (e.g. the template-copy step), which would
-  // be a second, pre-existing injection site if init ran — out of scope
-  // here since workdir is trusted deployment config, not request-time
-  // input funneled through exec()'s command/env/argv.
+  // `workdir`: initializeSandbox() interpolates `this.workdir` unescaped
+  // into shell commands (e.g. the template-copy step), which would be a
+  // second, pre-existing injection site if init ran — out of scope here
+  // since workdir is trusted deployment config, not request-time input
+  // funneled through exec()'s command/env/argv.
   const sandbox = new DaytonaSandbox({
     name: "existing-for-test",
     ...(workdir !== undefined ? { workdir } : {}),
@@ -165,7 +160,7 @@ async function createRealShellSandbox(workdir?: string) {
     exec: (command: string[], opts?: Parameters<typeof attached.exec>[1]) =>
       attached.exec(command, { cwd: "/tmp", ...opts }),
   };
-  return { handle, SandboxExecError, sessionProcess };
+  return { handle, SandboxExecError, start };
 }
 
 type Handle = Awaited<ReturnType<typeof createRealShellSandbox>>["handle"];
@@ -235,18 +230,20 @@ describe("DaytonaHandle.exec — real shell execution", () => {
     expect(result.chunks.join("")).toBe(`${value}|${value}|/tmp\n`);
   });
 
-  it.each([null, undefined])("rejects unknown status %s", async (exitCode) => {
-    const { handle, sessionProcess } = await createRealShellSandbox();
-    sessionProcess.getSessionCommand.mockResolvedValueOnce({ exitCode });
+  it("does not take an end without an exit code for a success", async () => {
+    const { handle, start } = await createRealShellSandbox();
+    start.mockResolvedValueOnce(
+      fakeProcess({ type: "state", result: { reason: "lost" } }) as never,
+    );
     expect((await collectExec(handle, ["echo", "test"])).error).toMatchObject({
+      message: "Command ended without an exit code (lost)",
       code: "nonzero_exit",
       exitCode: null,
     });
   });
 
   it("rejects empty argv and invalid env before launch", async () => {
-    const { handle, sessionProcess } = await createRealShellSandbox();
-    const calls = sessionProcess.executeSessionCommand.mock.calls.length;
+    const { handle, start } = await createRealShellSandbox();
     for (const command of [[], [""]])
       expect((await collectExec(handle, command)).error).toMatchObject({
         code: "spawn_failed",
@@ -258,7 +255,7 @@ describe("DaytonaHandle.exec — real shell execution", () => {
         })
       ).error,
     ).toMatchObject({ code: "spawn_failed" });
-    expect(sessionProcess.executeSessionCommand).toHaveBeenCalledTimes(calls);
+    expect(start).not.toHaveBeenCalled();
   });
   it("delivers stdout from a normal command", async () => {
     const { handle } = await createRealShellSandbox();
@@ -286,14 +283,8 @@ describe("DaytonaHandle.exec — real shell execution", () => {
     const marker = `pwn-daytona-${process.pid}-${Date.now()}`;
     const maliciousValue = `\`touch /tmp/${marker}.txt\`; $(echo pwned)`;
 
-    // NODE_PATH/PATH are the only env keys the adapter's envExports line
-    // exports (see exec()'s `.filter(([key]) => key === "NODE_PATH" || key === "PATH")`),
-    // and both are derived from `this.workdir` rather than read from
-    // caller-supplied `opts.env` — the adapter spreads `...opts?.env`
-    // *before* its own hardcoded NODE_PATH/PATH keys, so a caller-supplied
-    // value is always overwritten and never reaches the export line.
-    // `workdir` is the only caller-reachable value that actually flows
-    // unescaped into that line, so we smuggle the payload through it.
+    // NODE_PATH and PATH are derived from `workdir`. They travel through the
+    // process's own env channel, so no shell ever parses them.
     const { handle } = await createRealShellSandbox(
       `/workspace-${maliciousValue}`,
     );
@@ -353,13 +344,13 @@ describe("DaytonaHandle.exec — real shell execution", () => {
     const { error } = await collectExec(handle, [
       "sh",
       "-c",
-      "echo failure detail 1>&2; exit 42",
+      "echo failure detail: line 1 1>&2; exit 42",
     ]);
     expect(error).toBeInstanceOf(SandboxExecError);
     const execError = error as SandboxExecErrorType;
     expect(execError.code).toBe("nonzero_exit");
     expect(execError.exitCode).toBe(42);
-    expect(execError.stderr).toContain("failure detail");
+    expect(execError.stderr).toBe("failure detail: line 1\n");
     expect(execError.retryable).toBe(false);
   });
 
@@ -396,5 +387,103 @@ describe("DaytonaHandle.exec — real shell execution", () => {
     ]);
     expect(error).toBeNull();
     expect(chunks.join("")).toContain("ok");
+  });
+
+  it("sets IS_SANDBOX, which Claude Code needs as root, unless the caller does", async () => {
+    const { handle } = await createRealShellSandbox();
+    const command = ["sh", "-c", 'printf %s "$IS_SANDBOX"'];
+    expect((await collectExec(handle, command)).chunks.join("")).toBe("1");
+    const own = await collectExec(handle, command, {
+      env: { IS_SANDBOX: "0" },
+    });
+    expect(own.chunks.join("")).toBe("0");
+  });
+
+  it("ends with the command, not with a background process that keeps the output open", async () => {
+    const { handle } = await createRealShellSandbox();
+    const startedAt = Date.now();
+    const { chunks, error } = await collectExec(handle, [
+      "sh",
+      "-c",
+      "(sleep 3; echo late) & echo now",
+    ]);
+    expect(error).toBeNull();
+    expect(chunks.join("")).toBe("now\n");
+    expect(Date.now() - startedAt).toBeLessThan(2500);
+  });
+
+  it("reports a command that runs into the timeout", async () => {
+    const { handle } = await createRealShellSandbox();
+    const { chunks, error } = await collectExec(
+      handle,
+      ["sh", "-c", "echo before; sleep 10"],
+      { timeout: 300 },
+    );
+    expect(chunks.join("")).toBe("before\n");
+    expect(error).toMatchObject({ code: "timeout", exitCode: null });
+  });
+
+  it("stops the command and ends the output when the signal aborts", async () => {
+    const { handle, start } = await createRealShellSandbox();
+    const controller = new AbortController();
+    const chunks: string[] = [];
+    for await (const chunk of handle.exec(
+      ["sh", "-c", "echo started; sleep 10; echo finished"],
+      { signal: controller.signal },
+    )) {
+      chunks.push(new TextDecoder().decode(chunk));
+      controller.abort();
+    }
+
+    expect(chunks.join("")).toBe("started\n");
+    const command = await start.mock.results[0].value;
+    expect(command.kill.mock.calls).toEqual([
+      [{ signal: "TERM", escalateAfterSeconds: 5 }],
+    ]);
+    await vi.waitFor(() => expect(command.child.signalCode).toBe("SIGTERM"));
+  });
+
+  it("stops the command on abort even if the caller has stopped reading", async () => {
+    const { handle, start } = await createRealShellSandbox();
+    const controller = new AbortController();
+    for await (const _ of handle.exec(["sh", "-c", "echo started; sleep 10"], {
+      signal: controller.signal,
+    })) {
+      break;
+    }
+    const command = await start.mock.results[0].value;
+    expect(command.kill).not.toHaveBeenCalled();
+
+    controller.abort();
+
+    expect(command.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start a command when the signal has already aborted", async () => {
+    const { handle, start } = await createRealShellSandbox();
+    const { chunks, error } = await collectExec(handle, ["echo", "test"], {
+      signal: AbortSignal.abort(),
+    });
+    expect(chunks).toEqual([]);
+    expect(error).toBeNull();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("stops the command when its output can no longer be read", async () => {
+    const { handle, start, SandboxExecError } = await createRealShellSandbox();
+    const command = fakeProcess(
+      { type: "log", frame: { channel: "stdout", data: "partial" } },
+      new Error("process log stream failed before eof"),
+    );
+    start.mockResolvedValueOnce(command as never);
+
+    const { chunks, error } = await collectExec(handle, ["echo", "test"]);
+
+    expect(chunks.join("")).toBe("partial");
+    expect(error).toBeInstanceOf(SandboxExecError);
+    expect((error as Error).message).toBe(
+      "process log stream failed before eof",
+    );
+    expect(command.kill).toHaveBeenCalledTimes(1);
   });
 });

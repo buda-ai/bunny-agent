@@ -45,7 +45,11 @@ make daytona
 make daytona TEMPLATE=researcher
 ```
 
-Requires: `daytona` CLI, `DAYTONA_API_KEY` in `.env`.
+Requires: `DAYTONA_API_KEY` in `.env`.
+
+Daytona builds the snapshot from the published `vikadata/bunny-agent` image and the files of the template, so this needs neither Docker nor the `daytona` CLI. To start from your own image, push it to a registry and add `DAYTONA_BASE_IMAGE=<image>`.
+
+On Daytona v2 a snapshot is called an image, and its name has no `/` or `:`. `make daytona` and `DaytonaSandbox` replace them with `-`, so you can keep names like `vikadata/bunny-agent:0.1.0`. Snapshots that you made on Daytona v0 have to be built again.
 
 ### E2B
 
@@ -101,7 +105,7 @@ docker build -f docker/bunny-agent-claude/Dockerfile.local -t vikadata/bunny-age
 | `make image-local-push` | Build image-local + push to Docker Hub        |
 | `make image-push`    | Build image + push to Docker Hub                  |
 | `make build`         | Build local image                                |
-| `make daytona`   | Build + deploy to Daytona      |
+| `make daytona`   | Build the snapshot on Daytona  |
 | `make e2b`       | Deploy to E2B                  |
 | `make clean`     | Remove local image             |
 

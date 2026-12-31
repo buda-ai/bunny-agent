@@ -11,8 +11,7 @@
  * remote `sh -c`. Not a substitute for independent argv/env channels where
  * the sandbox transport supports them (preferred when available) — this is
  * the fallback for transports that only accept a single shell command
- * string. Sandock and E2B provide separate native env/cwd channels;
- * Daytona session commands require quoted shell exports.
+ * string. Sandock, E2B and Daytona provide separate native env/cwd channels.
  */
 export function posixShellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
